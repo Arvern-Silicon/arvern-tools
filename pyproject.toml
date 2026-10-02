@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arvern-tools"
+dynamic = ["version"]
+description = "Host-side tools for the aRVern RISC-V core external debug interface (DMI over UART, I2C or JTAG)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "BSD-3-Clause" }
+authors = [{ name = "aRVern-dev", email = "arvernsilicon@gmail.com" }]
+keywords = ["riscv", "debug", "jtag", "dmi", "openocd", "arvern", "fpga"]
+classifiers = [
+    "License :: OSI Approved :: BSD License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Embedded Systems",
+]
+
+# The core library and CLI depend only on pyserial. The GUI (PySide6) and the
+# ELF loader (pyelftools) are optional extras so a minimal headless install stays
+# small. The mock DTM used by the test suite is pure-Python (no pyserial needed).
+dependencies = [
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+elf = ["pyelftools>=0.29"]
+disasm = ["capstone>=5.0"]
+ftdi = ["pyftdi>=0.55"]
+gui = ["PySide6>=6.5", "pyelftools>=0.29", "capstone>=5.0"]
+dev = ["pytest>=7.0", "pyelftools>=0.29", "pyftdi>=0.55"]   # the full test suite
+
+[project.scripts]
+arvern-cli        = "arvern_debug.cli:main"
+arvern-loader     = "arvern_debug.loader:main"
+arvern-minidebug  = "arvern_debug.gui:main"
+arvern-gdbserver  = "arvern_debug.gdbserver:main"
+
+[project.urls]
+Homepage = "https://github.com/Arvern-Silicon/arvern-tools"
+
+[tool.setuptools.dynamic]
+version = { attr = "arvern_debug.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"arvern_debug.gui" = ["resources/*.png"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
