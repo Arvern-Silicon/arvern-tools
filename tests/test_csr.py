@@ -75,6 +75,16 @@ def test_marv_cfg_fields_aRVern_config():
     assert f["S+U modes"] == "yes"
     assert f["External debug"] == "yes"
     assert f["Custom CSR"] == "yes"
+    assert f["Cache sideband"] == "no"
+
+
+def test_marv_cfg_cache_sideband():
+    # Core 1.1.0 default build with CACHE_IF_EN=1: marv_cfg[28] set, nothing else moves.
+    f = dict(marv_cfg_fields(0x144714FF))
+    assert f["Cache sideband"] == "yes"
+    assert f["C extension"] == "Zca+Zcb+Zcmp+Zcmt"
+    assert f["PMP"] == "16 entries + Smepmp"
+    assert dict(marv_cfg_fields(0x044714FF))["Cache sideband"] == "no"
 
 
 def test_marv_cfg_distinguishes_zbc():

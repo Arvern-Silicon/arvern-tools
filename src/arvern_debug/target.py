@@ -83,8 +83,13 @@ class Target:
         if name in TRANSPORTS:
             adapter = kw.get("adapter", "auto")
             if adapter == "auto":
-                from .ports import detect_adapter
-                adapter = detect_adapter(name)          # raises if none / ambiguous
+                from .ports import adapter_for_port, detect_adapter
+                # An explicit port names the adapter by itself (its VID/PID, or a
+                # pyftdi ftdi:// URL); only scan the bus when no port was given,
+                # so another plugged-in adapter can't make it "ambiguous".
+                adapter = adapter_for_port(name, kw.get("port"))
+                if adapter is None:
+                    adapter = detect_adapter(name)      # raises if none / ambiguous
                 if log:
                     log(f"auto-detected {name} adapter: {adapter}")
             valid = _TRANSPORT_ADAPTERS[name]
@@ -159,8 +164,7 @@ class Target:
             _log(f"UART via USB-ISS (serial mode) on {port} @ {baud} baud")
         else:
             transport = cls._make_uart_transport(port, baud, break_baud, timeout, fast, _log)
-        dm = DebugModule.over(transport, timeout=timeout)
-        dm.connect()
+        dm = cls._connect_dm(transport, timeout)
         # Surface the pipeline window: >1 means DMI batching (register/memory/step
         # reads) engages; ==1 means the DTM advertises no usable RX FIFO and every
         # transaction is a separate round trip (the big interactive-latency knob).
@@ -231,8 +235,7 @@ class Target:
             raise ArvernDebugError(
                 f"unknown I2C adapter {adapter!r} (expected 'usb-iss' or 'ft232h')")
         transport = I2cTransport(backend, target_addr=target_addr, read_timeout=timeout)
-        dm = DebugModule.over(transport, timeout=timeout)
-        dm.connect()
+        dm = cls._connect_dm(transport, timeout)
         _log(f"I2C ({adapter}) link up: target 0x{target_addr:02x} @ {speed}, "
              f"pipeline window={dm.pipeline_window} (I2C is un-pipelined -- "
              "one write-then-read per transaction)")
@@ -257,13 +260,27 @@ class Target:
         url = url if (url and str(url).startswith("ftdi://")) else DEFAULT_URL
         transport = JtagTransport(url=url, frequency=frequency, timeout=timeout,
                                   idle=idle, pipeline=pipeline)
-        dm = DebugModule.over(transport, timeout=timeout)
-        dm.connect()
+        dm = cls._connect_dm(transport, timeout)
         _log(f"JTAG link up on {transport.url}: IDCODE=0x{transport.idcode:08x}, "
              f"dtmcs=0x{transport.dtmcs:08x} (idle={transport.idle_cycles}), "
              f"pipeline window={dm.pipeline_window} "
              f"({'batched' if dm.pipeline_window > 1 else 'un-pipelined'})")
         return cls(dm)
+
+    @staticmethod
+    def _connect_dm(transport, timeout):
+        """Bring the DM up over ``transport``; close the transport (releasing the
+        port / USB device) if that fails, so a retry can open it again."""
+        dm = DebugModule.over(transport, timeout=timeout)
+        try:
+            dm.connect()
+        except BaseException:
+            try:
+                transport.close()
+            except Exception:  # noqa: BLE001 -- keep the original error
+                pass
+            raise
+        return dm
 
     @classmethod
     def open_mock(cls, dm_model=None, timeout=1.0) -> "Target":
@@ -352,17 +369,24 @@ class Target:
     def _to_words(self, addr: int, data: bytes):
         """Return ``(start_word_addr, [words])`` to write ``data`` at ``addr``.
 
-        Only reads existing memory when the head or tail is unaligned (a
-        read-modify-write to preserve the partial edge words); a fully word-
-        aligned image builds its words with no bus reads.
+        Only the partial edge words are read back (read-modify-write) -- the
+        first word when ``addr`` is unaligned, the last when the end is -- so an
+        image whose length isn't a multiple of 4 costs one extra word read, not
+        a read of the whole span. A fully word-aligned image needs no bus reads.
         """
         start = addr & ~0x3
         end = (addr + len(data) + 3) & ~0x3
-        if (addr & 0x3) or (len(data) & 0x3):
-            existing = self.dm.read_mem_block(start, (end - start) // 4)
-            buf = bytearray(b"".join(w.to_bytes(4, "little") for w in existing))
+        buf = bytearray(end - start)
+        head = bool(addr & 0x3)
+        tail = bool((addr + len(data)) & 0x3)
+        if end - start == 4:
+            if head or tail:
+                buf[0:4] = self.dm.read_mem_block(start, 1)[0].to_bytes(4, "little")
         else:
-            buf = bytearray(end - start)
+            if head:
+                buf[0:4] = self.dm.read_mem_block(start, 1)[0].to_bytes(4, "little")
+            if tail:
+                buf[-4:] = self.dm.read_mem_block(end - 4, 1)[0].to_bytes(4, "little")
         off = addr - start
         buf[off:off + len(data)] = data
         words = [int.from_bytes(buf[i:i + 4], "little") for i in range(0, len(buf), 4)]

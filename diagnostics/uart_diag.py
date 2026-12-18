@@ -92,7 +92,7 @@ def full_check(args):
     if adapter is None:
         return d.done()
     try:
-        port = args.port or autodetect_port()
+        port = args.port or autodetect_port(adapter)
         d.ok("serial port", port)
     except ArvernDebugError as exc:
         d.fail("serial port", str(exc), "pass -p <port>"); return d.done()
@@ -108,7 +108,7 @@ def full_check(args):
     try:
         t = Target.open_uart(port, baud=args.baud, adapter=adapter, log=lambda _m: None)
         d.ok("link up (auto-baud handshake)")
-    except ArvernDebugError as exc:
+    except (ArvernDebugError, OSError, ValueError) as exc:
         d.fail("link up (auto-baud handshake)", str(exc),
                "check TX->DTM RX / RX<-DTM TX / GND, DEBUG_EN=1, DTM_TYPE=1; "
                "bisect with --loopback / --sniff / --scan")
@@ -134,14 +134,21 @@ def main():
     g.add_argument("--scan", action="store_true", help="try 0x80 across bauds")
     a = ap.parse_args()
 
+    if a.baud <= 0:
+        ap.error(f"-b/--baud must be positive, got {a.baud}")
     if a.loopback or a.sniff is not None or a.scan:
         from arvern_debug.ports import autodetect_port
-        port = a.port or autodetect_port()
-        if a.loopback:
-            return mode_loopback(port, a.baud)
-        if a.sniff is not None:
-            return mode_sniff(port, a.baud, a.sniff)
-        return mode_scan(port)
+        from arvern_debug.errors import ArvernDebugError
+        try:
+            port = a.port or autodetect_port()
+            if a.loopback:
+                return mode_loopback(port, a.baud)
+            if a.sniff is not None:
+                return mode_sniff(port, a.baud, a.sniff)
+            return mode_scan(port)
+        except (ArvernDebugError, OSError, ValueError) as exc:  # no port / open failed / unplugged
+            print(f"  FAIL -- {exc}")
+            return 1
     return full_check(a)
 
 

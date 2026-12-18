@@ -32,7 +32,7 @@ def full_check(args):
     if adapter == "usb-iss":
         from arvern_debug.ports import autodetect_port
         try:
-            endpoint = args.port or autodetect_port()
+            endpoint = args.port or autodetect_port("usb-iss")
             d.ok("serial port", endpoint)
         except ArvernDebugError as exc:
             d.fail("serial port", str(exc), "pass -p <port>")
@@ -53,17 +53,21 @@ def full_check(args):
         except Exception as exc:  # noqa: BLE001
             d.fail("FT232H I2C open (pyftdi)", str(exc),
                    "check libusb access (macOS out-of-box, Linux udev, Windows Zadig) "
-                   "and the --url")
+                   "and the --url; clock stretching also needs AD7 jumpered to AD0 "
+                   "(SCL feedback)")
             return d.done()
 
     try:
         t = Target.open_i2c(endpoint, target_addr=args.i2c_addr, adapter=adapter,
                             speed=args.i2c_speed, log=lambda _m: None)
         d.ok("link up (DTM ACK)", f"addr 0x{args.i2c_addr:02x}")
-    except ArvernDebugError as exc:
+    except (ArvernDebugError, OSError, ValueError) as exc:
         d.fail("link up (DTM ACK)", str(exc),
                "check SDA/SCL wiring + pull-ups + common GND, DTM_TYPE=2, and that "
-               "--i2c-addr matches the DTM's I2C_ADDR (arv_dtm default 0x30)")
+               "--i2c-addr matches the DTM's I2C_ADDR (arv_dtm default 0x30)"
+               + ("; on an FT232H, clock stretching needs AD7 jumpered to AD0 "
+                  "(without it SCL-hold is ignored and reads return garbage)"
+                  if adapter == "ft232h" else ""))
         return d.done()
     try:
         check_dm(d, t, args.sba_addr)

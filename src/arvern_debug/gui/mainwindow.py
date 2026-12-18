@@ -24,7 +24,7 @@ import time
 
 import os
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal
+from PySide6.QtCore import QMetaObject, Qt, QSettings, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -79,6 +79,7 @@ from .. import __version__
 from . import theme
 from .controller import MOCK_PORT, DebugController
 from .links import LIBUSB_KEYS, LINKS, combo_port, link_port, split_link_key
+from .threads import THREAD_STOP_MS, keep_until_finished
 
 _BAUDS = ["9600", "57600", "115200", "230400", "460800", "921600", "1000000"]
 
@@ -329,28 +330,27 @@ class MainWindow(QMainWindow):
     sig_read_coreinfo = Signal()
     sig_toggle_breakpoint = Signal(object)
     sig_toggle_watchpoint = Signal(object, int, str)  # (addr, size, access r/w/rw)
-    sig_set_watchpoint_access = Signal(object, str)   # (addr, access) -- change existing
-    sig_toggle_watchpoint_enabled = Signal(object)    # (addr) -- disable/enable, keep entry
     sig_run_to = Signal(object)
     sig_poll_status = Signal()
     sig_read_mem = Signal(object, int)
     sig_write_mem = Signal(object, bytes)
     sig_read_code = Signal(object, int)
     sig_read_csrs = Signal(list)
-    sig_write_csr = Signal(int, int)        # addr, value
+    sig_write_csr = Signal(int, object)     # addr, value (object: 32-bit unsigned)
     sig_log_record = Signal(str)            # a Python logging record, for the Log pane
     sig_poll_watchpoints = Signal(bool, bool)  # quiet, all_rows
     sig_set_wp_mode = Signal(object, str)   # addr, 'off'|'r'|'w'|'rw'
     sig_set_wp_live = Signal(object, bool)  # addr, on -- toggle live polling
     sig_read_vars = Signal(object, bool)    # [(addr, size), ...], is_poll -- read ELF-variable values
-    sig_load = Signal(str, int, bool, bool)
+    sig_load = Signal(str, object, bool, bool)   # path, addr (object: 32-bit), verify, run
     sig_rtt_attach = Signal(object)   # control-block address, or None to scan
     sig_rtt_detach = Signal()
     sig_rtt_poll = Signal()
     sig_rtt_send = Signal(str)
 
     def __init__(self, image=None, port=None, baud=None, transport=None,
-                 i2c_addr=None, i2c_speed=None, jtag_freq=None) -> None:
+                 i2c_addr=None, i2c_speed=None, jtag_freq=None,
+                 break_baud=300) -> None:
         super().__init__()
         self.setWindowTitle(f"aRVern mini-debug {__version__}")
         self._connected = False
@@ -401,11 +401,17 @@ class MainWindow(QMainWindow):
         # Poll dmstatus while running so a breakpoint-hit halt is noticed.
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(300)
-        self._poll_timer.timeout.connect(self.sig_poll_status)
+        self._poll_timer.timeout.connect(self._on_status_tick)
+        # One status poll out at a time. On a dead link each one blocks for the
+        # transport timeout, so unthrottled ticks would queue without bound and
+        # Disconnect would wait behind the whole backlog.
+        self._status_poll_inflight = False
+        self._closed = False
 
         # -- worker thread + controller ---------------------------------------
         self._thread = QThread(self)
         self._ctl = DebugController()
+        self._ctl.break_baud = break_baud   # UART auto-baud break (--break-baud)
         self._ctl.moveToThread(self._thread)
         self._thread.start()
         self._wire_controller()
@@ -909,6 +915,7 @@ class MainWindow(QMainWindow):
                                     (WP_VALUE, "0x00000000", 24)):
             hdr.setSectionResizeMode(cidx, QHeaderView.Interactive)
             self.wp_table.setColumnWidth(cidx, fm.horizontalAdvance(sample) + pad + extra)
+        self._wp_fit_digits = 8         # hex digits the Value column was sized for
         # Name absorbs the slack: Stretch never reports a content-based width, so
         # neither a long symbol nor a new row can push the window wider.
         hdr.setSectionResizeMode(WP_NAME, QHeaderView.Stretch)
@@ -1299,8 +1306,6 @@ class MainWindow(QMainWindow):
         self.sig_read_coreinfo.connect(c.do_read_coreinfo)
         self.sig_toggle_breakpoint.connect(c.do_toggle_breakpoint)
         self.sig_toggle_watchpoint.connect(c.do_toggle_watchpoint)
-        self.sig_set_watchpoint_access.connect(c.do_set_watchpoint_access)
-        self.sig_toggle_watchpoint_enabled.connect(c.do_toggle_watchpoint_enabled)
         self.sig_run_to.connect(c.do_run_to)
         self.sig_poll_status.connect(c.do_poll_status)
         self.sig_read_mem.connect(c.do_read_mem)
@@ -1326,6 +1331,7 @@ class MainWindow(QMainWindow):
         c.breakpoints.connect(self._on_breakpoints)
         c.watchpoints.connect(self._on_watchpoints)
         c.halt_cause.connect(self._on_halt_cause)
+        c.status_polled.connect(self._on_status_polled)
         c.wp_values.connect(self._on_wp_values)
         c.memory.connect(self._on_memory)
         c.code.connect(self._on_code)
@@ -1502,6 +1508,7 @@ class MainWindow(QMainWindow):
         self._connecting = False
         self._halted = False
         self._poll_timer.stop()
+        self._status_poll_inflight = False
         self.connect_btn.setText("Connect")
         self.status_lbl.setText("not connected")
         self._set_conn_dot(theme.MUTED)
@@ -1533,6 +1540,15 @@ class MainWindow(QMainWindow):
             self._clear_code()
             self._highlight_fired_watchpoint(None)   # last hit no longer current
         self._update_enabled()
+
+    def _on_status_tick(self) -> None:
+        if self._status_poll_inflight or not self._connected:
+            return                          # skip, don't queue behind a slow link
+        self._status_poll_inflight = True
+        self.sig_poll_status.emit()
+
+    def _on_status_polled(self) -> None:
+        self._status_poll_inflight = False  # every poll acks, even a failed one
 
     def _on_registers(self, regs: dict) -> None:
         self.pc_lbl.setText(f"pc {regs.get('pc', 0):08x}")
@@ -1826,6 +1842,11 @@ class MainWindow(QMainWindow):
         self._watchpoints = set(norm)
         self._wp_access = {a: acc for a, (acc, _en) in norm.items()}
         self._wp_enabled = {a: en for a, (_acc, en) in norm.items()}
+        # Rebuild the per-row extras from this update, so removed rows drop out
+        # (a stale live=True would keep the live timer ticking at nothing).
+        self._wp_size = {a: s for a, s in self._wp_size.items() if a in norm}
+        self._wp_live = {a: on for a, on in self._wp_live.items() if a in norm}
+        self._wp_can_arm = {a: ok for a, ok in self._wp_can_arm.items() if a in norm}
         if isinstance(wps, dict):
             for a, v in wps.items():
                 if isinstance(v, dict):
@@ -1898,16 +1919,39 @@ class MainWindow(QMainWindow):
                 self.wp_table.setItem(row, WP_LIVE, live_item)
 
                 v = self._wp_vals.get(a)
-                width = (self._wp_size.get(a, 4) or 4) * 2
+                width = self._wp_value_digits(a)
                 txt = "" if v is None else f"0x{v:0{width}x}"
                 self._wp_last_text[a] = txt
                 val_item = QTableWidgetItem(txt)
                 val_item.setFlags(ro | Qt.ItemIsEditable)
-                val_item.setToolTip("double-click to type a new value (written to memory)")
+                tip = "double-click to type a new value (written to memory)"
+                if (self._wp_size.get(a, 4) or 4) > 8:
+                    tip = f"first 8 of {self._wp_size[a]} bytes\n" + tip
+                val_item.setToolTip(tip)
                 self.wp_table.setItem(row, WP_VALUE, val_item)
         finally:
             self._updating_wp_table = False
+        self._fit_wp_value_column()
         self._sync_wp_mode_editable()
+
+    def _wp_value_digits(self, addr) -> int:
+        """Hex digits shown for a row. A poll reads at most 8 bytes of a larger
+        struct or array, so show those only, not zeros for bytes never read."""
+        return min(self._wp_size.get(addr, 4) or 4, 8) * 2
+
+    def _fit_wp_value_column(self) -> None:
+        """Widen Value when a wider variable is added, so its digits are not elided.
+
+        Grows only, and only for a size not seen before: a width the user dragged
+        is kept.
+        """
+        digits = max((self._wp_value_digits(a) for a in self._watchpoints), default=0)
+        if digits <= self._wp_fit_digits:
+            return
+        self._wp_fit_digits = digits
+        need = self.wp_table.fontMetrics().horizontalAdvance("0x" + "0" * digits) + 24
+        if need > self.wp_table.columnWidth(WP_VALUE):
+            self.wp_table.setColumnWidth(WP_VALUE, need)
 
     def _sync_wp_mode_editable(self) -> None:
         """Break-on is halt-only: arming or re-aiming a trigger writes tdata1/tdata2
@@ -1964,7 +2008,9 @@ class MainWindow(QMainWindow):
             self._on_error("connect before writing a value")
             self._update_wp_values()                  # put the old text back
             return
-        size = self._wp_size.get(addr, 4) or 4
+        # Same width the poll reads (<= 8 bytes): writing the full size of an
+        # array/struct would zero every byte the cell never showed.
+        size = min(self._wp_size.get(addr, 4) or 4, 8)
         try:
             val = int(item.text().strip(), 0) & ((1 << (size * 8)) - 1)
         except ValueError:
@@ -2203,7 +2249,7 @@ class MainWindow(QMainWindow):
                 if a not in self._wp_vals:
                     continue
                 v = self._wp_vals[a]
-                width = (self._wp_size.get(a, 4) or 4) * 2
+                width = self._wp_value_digits(a)
                 txt = "" if v is None else f"0x{v:0{width}x}"
                 if txt != self._wp_last_text.get(a) and self._wp_last_text.get(a) is not None:
                     # Alternate the shade on each change: a value moving every poll
@@ -2405,6 +2451,18 @@ class MainWindow(QMainWindow):
             # forever. Stop cleanly instead of ticking into a dead link.
             self._rtt_timer.stop()
             self._rtt_poll_inflight = False
+        if msg.startswith("status poll"):
+            # The link stopped answering (adapter unplugged, target powered off).
+            # Polling on would block the worker for a timeout every tick; the hart
+            # state is now unknown, so stop showing RUNNING. Disconnect still works.
+            self._poll_timer.stop()
+            self._status_poll_inflight = False
+            self._stop_var_live()
+            self._rtt_timer.stop()
+            self._rtt_poll_inflight = False
+            self._set_hart_badge(None)
+            self.status_lbl.setText("link lost  ·  Disconnect, then reconnect")
+            self._set_conn_dot(theme.RED)
         if self._connecting:               # the pending connect failed -> clear the "connecting …" UI
             self._connecting = False
             self.status_lbl.setText("connection failed")
@@ -2472,10 +2530,26 @@ class MainWindow(QMainWindow):
 
     # -- teardown -------------------------------------------------------------
     def closeEvent(self, event) -> None:
-        # Ask the worker to drop the link, then stop its thread cleanly.
-        self._save_settings()
-        self._poll_timer.stop()
-        self.sig_disconnect.emit()
-        self._thread.quit()
-        self._thread.wait(2000)
+        # Drop the link on the worker, then stop its thread cleanly. Idempotent:
+        # a second close must not re-run the teardown.
+        if not self._closed:
+            self._closed = True
+            self._save_settings()
+            # Timers first, so nothing new is queued behind the disconnect.
+            self._poll_timer.stop()
+            self._wp_live_timer.stop()
+            self._rtt_timer.stop()
+            if self._thread.isRunning():
+                # Blocking, not a plain emit: a queued do_disconnect followed by
+                # quit() can let the worker's loop exit before it ever runs --
+                # SW breakpoint patches left in target RAM, port never closed.
+                # This waits for whatever the worker is busy with (a load runs
+                # to completion; dead-link I/O ends at the transport timeout).
+                QMetaObject.invokeMethod(self._ctl, "do_disconnect",
+                                         Qt.BlockingQueuedConnection)
+            self._thread.quit()
+            if not self._thread.wait(THREAD_STOP_MS):
+                # Never destroy a running QThread (Qt aborts the process): detach
+                # it from the window and keep it referenced until it finishes.
+                keep_until_finished(self._thread, self._ctl)
         super().closeEvent(event)

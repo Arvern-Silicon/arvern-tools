@@ -123,6 +123,9 @@ class UsbIssI2cBackend(I2cBackend):
         self.serial_baud = int(serial_baud)
         self.timeout = float(timeout)
         self._ser = None
+        # Left set when a reply was short/garbled: its late bytes may still be in
+        # flight, so the next transaction flushes the input first.
+        self._dirty = False
 
     # -- lifecycle -------------------------------------------------------------
     def open(self) -> None:
@@ -134,8 +137,18 @@ class UsbIssI2cBackend(I2cBackend):
                                       timeout=self.timeout)
         except Exception as exc:
             raise TransportError(f"could not open USB-ISS port {self.port!r}: {exc}") from exc
-        self._check_version()
-        self._set_mode()
+        try:
+            try:
+                self._check_version()
+                self._set_mode()
+            except OSError as exc:                # serial.SerialException (unplug, ...)
+                raise TransportError(
+                    f"USB-ISS I/O on {self.port} failed: {exc}") from exc
+        except BaseException:
+            # Don't leak the handle: a later open() would short-circuit on it
+            # and skip the (failed) setup.
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._ser is not None:
@@ -171,18 +184,30 @@ class UsbIssI2cBackend(I2cBackend):
         if self._ser is None:
             raise TransportError("USB-ISS backend used before open()")
         seq = direct_write_read_seq(addr7 & 0x7F, out, read_len)
-        self._ser.write(seq)
-        self._ser.flush()
-        # I2C_DIRECT reply is a 2-byte header then the read data
-        # (HW-confirmed on an FT-based USB-ISS, and matches the openMSP430 tcl):
-        #   success -> [0xff][byte_count]  then <byte_count> data bytes
-        #   failure -> [0x00][error_code]  (NACK / no device / bus error)
-        header = self._ser.read(2)
-        if len(header) < 2 or header[0] == 0x00:
-            raise TransportError(
-                f"USB-ISS I2C to 0x{addr7:02x} failed (header="
-                f"{header.hex() or '<nothing>'}; 00xx = NACK/no device/bus error)")
-        data = self._ser.read(read_len)
+        try:
+            if self._dirty:
+                self._ser.reset_input_buffer()    # drop a late reply to a failed op
+            self._dirty = True                    # cleared only on a clean reply
+            self._ser.write(seq)
+            self._ser.flush()
+            # I2C_DIRECT reply is a 2-byte header then the read data
+            # (HW-confirmed on an FT-based USB-ISS, and matches the openMSP430 tcl):
+            #   success -> [0xff][byte_count]  then <byte_count> data bytes
+            #   failure -> [0x00][error_code]  (NACK / no device / bus error)
+            header = self._ser.read(2)
+            if len(header) < 2 or header[0] != 0xFF:
+                raise TransportError(
+                    f"USB-ISS I2C to 0x{addr7:02x} failed (header="
+                    f"{header.hex() or '<nothing>'}; 00xx = NACK/no device/bus error)")
+            if header[1] != read_len:
+                raise TransportError(
+                    f"USB-ISS I2C to 0x{addr7:02x}: adapter reports {header[1]} "
+                    f"bytes read, expected {read_len} (header={header.hex()})")
+            data = self._ser.read(read_len)
+        except OSError as exc:                    # serial.SerialException (unplug, ...)
+            raise TransportError(f"USB-ISS I/O on {self.port} failed: {exc}") from exc
+        if len(data) == read_len:
+            self._dirty = False
         return data
 
     def __repr__(self) -> str:

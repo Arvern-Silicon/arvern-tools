@@ -68,10 +68,13 @@ class DebugController(QObject):
     rtt_text = Signal(str)                 # decoded text drained from RTT up-channel 0
     rtt_status = Signal(object)            # {"summary", "up", "down"} on attach, None on detach
     halt_cause = Signal(object)            # {"cause": <dcsr.cause 1-5>, "pc": <dpc>} on each halt
+    status_polled = Signal()               # ack for every do_poll_status, success or not
     variables = Signal(object, bool)       # {addr: value|None}, is_poll -- ELF-variable values
     busy = Signal(bool)                    # brackets every long operation
     error = Signal(str)                    # human-readable failure text
     log = Signal(str)                      # informational line for the log pane
+
+    break_baud = 300                       # UART auto-baud break baud (9/break_baud s)
 
     def __init__(self) -> None:
         super().__init__()
@@ -93,6 +96,14 @@ class DebugController(QObject):
         # two polls. An incremental decoder holds the partial sequence instead of
         # emitting a replacement char for each half.
         self._rtt_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        # Last hart state pushed to the UI. The status poll reports a halt only on
+        # a running->halted edge: re-reporting would re-read hit0 (already cleared)
+        # and replace the exact watchpoint message with a vague one.
+        self._reported_halted: bool | None = None
+        # A reset clears dcsr.ebreakm. After a reset that leaves the hart running
+        # it cannot be re-armed (CSR access is halt-only), so that is done on the
+        # next halt instead -- else an injected ebreak traps into the firmware.
+        self._need_rearm = False
 
     @property
     def connected_ok(self) -> bool:
@@ -138,10 +149,33 @@ class DebugController(QObject):
         if self._target is None:
             return
         halted = self._target.is_halted()
+        if halted and self._need_rearm:
+            self._rearm_debug()
+        self._reported_halted = halted
         self.hart_state.emit(halted)
         if halted:
             self.registers.emit(self._target.registers())
             self._emit_halt_cause()
+
+    def _rearm_debug(self) -> None:
+        """Re-establish what a reset clears (hart must be halted): dcsr.ebreakm so
+        a software-breakpoint ebreak enters Debug Mode, plus the sticky havereset."""
+        self._target.dm.enable_ebreak_debug()
+        self._target.dm.ack_havereset()
+        self._need_rearm = False
+
+    def _reset_link_state(self) -> None:
+        """Forget everything tied to the current link (bookkeeping only, no I/O)."""
+        self._breakpoints = {}
+        self._temp_bps = set()
+        self._watchpoints = {}
+        self._disabled_watchpoints = {}
+        self._wp_size = {}
+        self._wp_live = {}
+        self._trigger_count = 0
+        self._rtt = None               # the block address dies with the link
+        self._reported_halted = None
+        self._need_rearm = False
 
     def _emit_halt_cause(self) -> None:
         """Report *why* the hart is halted: dcsr.cause + the halted pc (dpc), plus
@@ -173,6 +207,17 @@ class DebugController(QObject):
                    adapter: str = "auto", jtag_freq: int = 1_000_000) -> None:
         """Open the link. ``adapter`` is the host bridge for ``transport``
         (UART: ``auto``/``generic``/``usb-iss``; I2C: ``usb-iss``/``ft232h``)."""
+        if self._target is not None:
+            # A second Connect (e.g. a double-click) must not leak the first
+            # port: drop the old link first, best-effort.
+            self.log.emit("connect: closing the previous link first")
+            old, self._target = self._target, None
+            self._reset_link_state()
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001 - the old link may already be dead
+                _log.debug("closing the previous link failed", exc_info=True)
+
         def run():
             if port == MOCK_PORT:
                 self._target = Target.open_mock()
@@ -193,39 +238,53 @@ class DebugController(QObject):
                 self.log.emit(f"connected: JTAG (FT232H) @ {jtag_freq/1e6:g} MHz TCK")
             else:
                 self._target = Target.open_uart(port, baud=baud,
+                                                break_baud=self.break_baud,
                                                 adapter=adapter, log=self.log.emit)
                 desc = "UART via USB-ISS" if adapter == "usb-iss" else "UART"
                 self.log.emit(f"connected: {desc} on {port} @ {baud} baud")
-            self.connected.emit(self._target.info())
+            self._need_rearm = True    # dcsr.ebreakm is unknown on a fresh link
+            try:
+                info = self._target.info()
+            except BaseException:
+                # The port opened but the DM does not answer: close it rather
+                # than keep a half-open link while the UI reports a failure.
+                t, self._target = self._target, None
+                try:
+                    t.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self.connected.emit(info)
             self._emit_state()
         self._guard("connect", run, needs_target=False)
 
     @Slot()
     def do_disconnect(self) -> None:
-        # Un-patch software breakpoints before dropping the link (best-effort:
-        # only possible while halted).
-        if self._target is not None:
-            try:
-                if self._target.is_halted():
-                    self._restore_sw_breakpoints()
-            except ArvernDebugError:
-                pass
-        self._breakpoints = {}
-        self._temp_bps = set()
-        self._watchpoints = {}
-        self._disabled_watchpoints = {}
-        self._wp_size = {}
-        self._wp_live = {}
-        self._trigger_count = 0
-        self._rtt = None               # the block address dies with the link
-        self.rtt_status.emit(None)
-        if self._target is not None:
-            try:
-                self._target.close()
-            finally:
-                self._target = None
+        """Drop the link. Always completes, even on a dead/unplugged adapter:
+        link exceptions are swallowed and ``disconnected`` is always emitted, so
+        the UI is never left stuck "connected"."""
+        try:
+            # Un-patch software breakpoints before dropping the link
+            # (best-effort: only while halted, and skipped on a dead link).
+            if self._target is not None:
+                try:
+                    if self._target.is_halted():
+                        self._restore_sw_breakpoints()
+                except Exception:  # noqa: BLE001 - e.g. a serial error on unplug
+                    _log.debug("disconnect: breakpoint restore skipped", exc_info=True)
+            self._reset_link_state()
+            self.rtt_status.emit(None)
+            if self._target is not None:
+                t, self._target = self._target, None
+                try:
+                    t.close()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.emit(f"disconnect: closing the link failed: {exc}")
+                    _log.debug("close failed", exc_info=True)
                 self.log.emit("disconnected")
-        self.disconnected.emit()
+        finally:
+            self._target = None
+            self.disconnected.emit()
 
     # -- run control -----------------------------------------------------------
     @Slot()
@@ -303,10 +362,13 @@ class DebugController(QObject):
             self._restore_sw_breakpoints()  # un-patch code (reset preserves memory)
             if halt_on_reset:
                 self._target.dm.reset_halt()    # arm resethaltreq -> halt at reset vector
+                self._rearm_debug()             # the reset cleared dcsr.ebreakm
                 self.log.emit("reset (halted at reset vector)")
             else:
                 self._target.dm.clr_resethaltreq()  # ensure a plain reset runs
                 self._target.reset()
+                self._target.dm.ack_havereset()
+                self._need_rearm = True         # ebreakm: re-armed on the next halt
                 self.log.emit("reset (running)")
             self._forget_breakpoints()      # ndmreset wipes the trigger CSRs
             self._emit_state()
@@ -384,7 +446,7 @@ class DebugController(QObject):
             self.log.emit(f"read {got}/{len(addrs)} CSRs")
         self._guard("read CSRs", run)
 
-    @Slot(int, int)
+    @Slot(int, object)
     def do_write_csr(self, addr: int, value: int) -> None:
         """Write one CSR, then read it back: WARL fields show what the core kept."""
         def run():
@@ -431,7 +493,7 @@ class DebugController(QObject):
                     lambda: self.code.emit(addr, self._target.read_mem(addr, length)))
 
     # -- firmware load ---------------------------------------------------------
-    @Slot(str, int, bool, bool)
+    @Slot(str, object, bool, bool)
     def do_load(self, path: str, addr: int, verify: bool, run_after: bool) -> None:
         """Load ``path`` (ELF or raw binary) over SBA, streaming progress.
 
@@ -453,14 +515,20 @@ class DebugController(QObject):
 
             if not self._target.is_halted():
                 self._target.halt()
+                self._reported_halted = True
                 self.hart_state.emit(True)
                 self.log.emit("halted for load")
+            # Un-patch software breakpoints first: the reset below drops their
+            # bookkeeping, and an ebreak outside the new image would survive it.
+            self._restore_sw_breakpoints()
 
             with open(path, "rb") as fh:
                 is_elf = fh.read(4) == b"\x7fELF"
+            entry = None
             if is_elf:
                 image = self._target.load_elf(path, verify=verify, progress=prog)
-                self.log.emit(f"loaded ELF {path}  (entry 0x{image.entry:08x})")
+                entry = image.entry
+                self.log.emit(f"loaded ELF {path}  (entry 0x{entry:08x})")
             else:
                 with open(path, "rb") as fh:
                     data = fh.read()
@@ -468,13 +536,28 @@ class DebugController(QObject):
                 self.log.emit(f"loaded {len(data)} B @ 0x{addr:08x}")
 
             self.loaded.emit(path)  # UI builds the DWARF source map from it
-            # A load always resets the hart to the reset vector so the new image
-            # actually starts from the top; "run after load" additionally lets it go.
-            if run_after:
+            # A load always resets the hart so the new image starts from the top;
+            # "run after load" additionally lets it go. An ELF starts at its entry
+            # point, as in arvern-loader: the reset vector may lead elsewhere (a
+            # RAM-linked image on a board that resets into a boot ROM).
+            if entry is not None:
+                self._target.reset_halt()
+                self._rearm_debug()              # the reset cleared dcsr.ebreakm
+                self._target.write_csr(REGNO_DPC, entry)
+                if run_after:
+                    self._target.resume()
+                    self.log.emit(f"reset -- running from the entry point 0x{entry:08x}")
+                else:
+                    self.log.emit(f"reset -- halted at the entry point 0x{entry:08x}")
+            elif run_after:
+                self._target.dm.clr_resethaltreq()   # ensure the reset runs
                 self._target.reset()
+                self._target.dm.ack_havereset()
+                self._need_rearm = True          # ebreakm: re-armed on the next halt
                 self.log.emit("reset -- running from the reset vector")
             else:
                 self._target.reset_halt()
+                self._rearm_debug()              # the reset cleared dcsr.ebreakm
                 self.log.emit("reset -- halted at the reset vector")
             self._forget_breakpoints()   # the reset wiped any trigger CSRs
             self._emit_state()
@@ -499,16 +582,21 @@ class DebugController(QObject):
             # Clean slate: drop any triggers a prior session left armed.
             for i in range(self._trigger_count):
                 self._target.dm.clear_trigger(i)
-            self._breakpoints = {}
-            self._watchpoints = {}
-            self._disabled_watchpoints = {}
-            self._wp_size = {}
-            self._wp_live = {}
+            # Only entries that held a trigger are invalid now. Live-only watch
+            # rows (added from the ELF list before the first halt) hold none and
+            # must survive, as must software breakpoints (ebreak patches in RAM).
+            self._breakpoints = {a: e for a, e in self._breakpoints.items()
+                                 if e[0] != "hw"}
+            self._temp_bps &= set(self._breakpoints)
+            for addr in list(self._watchpoints):
+                del self._watchpoints[addr]
+                self._wp_size.pop(addr, None)
+                self._wp_live.pop(addr, None)
             info["dm_version"] = self._target.info()["dm_version"]
             info["idcode"] = getattr(self._target.dm.dmi.transport, "idcode", None)
             self.coreinfo.emit(info)
-            self.breakpoints.emit(set())
-            self.watchpoints.emit(set())
+            self.breakpoints.emit(set(self._breakpoints))
+            self._emit_watchpoints()
         self._guard("read core info", run)
 
     # -- hardware breakpoints (Sdtrig) -----------------------------------------
@@ -540,8 +628,6 @@ class DebugController(QObject):
             self.log.emit(f"running to 0x{addr:08x}")
             self._emit_state()
         self._guard("run to cursor", run)
-
-    _ACCESS_BITS = {"rw": 0b11, "w": 0b10, "r": 0b01}
 
     def _emit_watchpoints(self) -> None:
         """Push all watchpoints (enabled + disabled) as {addr: {access, enabled}}."""
@@ -620,52 +706,6 @@ class DebugController(QObject):
             if not quiet:
                 self.log.emit(f"read {len(out)} live watchpoint(s)")
         self._guard("poll watchpoints", run, background=not all_rows)
-
-    @Slot(object)
-    def do_toggle_watchpoint_enabled(self, addr: int) -> None:
-        """Disable an active watchpoint (freeing its trigger but keeping the entry)
-        or re-enable a disabled one on a free trigger. Config is preserved."""
-        def run():
-            if addr in self._watchpoints:                # enabled -> disable
-                idx, acc = self._watchpoints.pop(addr)
-                t1 = self._target.dm.read_trigger_tdata1(idx) & ~MCONTROL6_HIT0
-                t2 = self._target.dm.read_trigger_tdata2(idx)
-                self._target.dm.clear_trigger(idx)        # frees the trigger slot
-                self._disabled_watchpoints[addr] = (t1, t2, acc)
-                self.log.emit(f"watchpoint disabled @ 0x{addr:08x} (trigger freed)")
-            elif addr in self._disabled_watchpoints:      # disabled -> enable
-                t1, t2, acc = self._disabled_watchpoints[addr]
-                idx = self._free_trigger()
-                if idx is None:
-                    self.error.emit(
-                        f"no free trigger to re-enable watchpoint @ 0x{addr:08x}")
-                    return
-                self._target.dm.write_trigger(idx, t1, t2)
-                self._watchpoints[addr] = (idx, acc)
-                del self._disabled_watchpoints[addr]
-                self.log.emit(f"watchpoint enabled @ 0x{addr:08x} (HW trigger {idx})")
-            else:
-                return
-            self._emit_watchpoints()
-        self._guard("watchpoint enable", run)
-
-    @Slot(object, str)
-    def do_set_watchpoint_access(self, addr: int, access: str) -> None:
-        """Change a watchpoint's access type (r/w/rw) in place (enabled or disabled)."""
-        def run():
-            if addr in self._watchpoints:
-                idx = self._watchpoints[addr][0]
-                self._target.dm.set_trigger_access(idx, access)
-                self._watchpoints[addr] = (idx, access)
-            elif addr in self._disabled_watchpoints:      # patch the saved config
-                t1, t2, _acc = self._disabled_watchpoints[addr]
-                t1 = (t1 & ~0x3) | self._ACCESS_BITS[access]
-                self._disabled_watchpoints[addr] = (t1, t2, access)
-            else:
-                return
-            self.log.emit(f"watchpoint @ 0x{addr:08x} access -> [{access}]")
-            self._emit_watchpoints()
-        self._guard("watchpoint access", run)
 
     @Slot(object, str)
     def do_set_watchpoint_mode(self, addr: int, mode: str) -> None:
@@ -756,20 +796,27 @@ class DebugController(QObject):
     @Slot()
     def do_poll_status(self) -> None:
         """Cheap running->halted check: if the hart has halted (e.g. hit a
-        breakpoint), report the new state + registers. Driven by a UI timer."""
-        if self._target is None:
-            return
+        breakpoint), report the new state + registers. Driven by a UI timer.
+
+        Always answers with ``status_polled`` (the UI's in-flight ack), and runs
+        under the guard so ANY failure -- including a raw serial exception from an
+        unplugged adapter -- arrives as a ``"status poll: ..."`` error. A halt is
+        reported once, on the running->halted edge: a repeat would re-read the
+        (already cleared) trigger hit bits and lose which watchpoint fired."""
+        def run():
+            if not self._target.is_halted() or self._reported_halted:
+                return
+            # auto-clear a run-to-cursor temp breakpoint we've now reached
+            if self._temp_bps:
+                pc = self._target.pc()
+                if pc in self._breakpoints and pc in self._temp_bps:
+                    self._remove_breakpoint(pc)
+                    self.breakpoints.emit(set(self._breakpoints))
+            self._emit_state()   # hart_state + registers + halt_cause
         try:
-            if self._target.is_halted():
-                # auto-clear a run-to-cursor temp breakpoint we've now reached
-                if self._temp_bps:
-                    pc = self._target.pc()
-                    if pc in self._breakpoints and pc in self._temp_bps:
-                        self._remove_breakpoint(pc)
-                        self.breakpoints.emit(set(self._breakpoints))
-                self._emit_state()   # hart_state + registers + halt_cause
-        except ArvernDebugError as exc:
-            self.error.emit(f"poll: {exc}")
+            self._guard("status poll", run, background=True)
+        finally:
+            self.status_polled.emit()
 
     # -- RTT terminal ----------------------------------------------------------
     # All of this runs against a *running* hart: SBA arbitrates for the data AHB

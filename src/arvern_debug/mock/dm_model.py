@@ -17,10 +17,26 @@ Access-Register with a GPR/CSR file, and System Bus Access over a dict-backed
 memory). It lets the whole core lib + CLI be regression-tested headless, with no
 serial port and no hardware.
 
-It is intentionally faithful where the host code depends on semantics (halt/run
-state, abstract cmderr gating on "hart not halted", SBA autoincrement + readondata
-chaining, W1C error clears) and intentionally simplified elsewhere (sbbusy is
-always 0 -- accesses are instantaneous; single hart).
+It is intentionally faithful where the host code depends on semantics, matching
+``arv_debug_dm.v`` / ``arv_debug_sba.v``: halt/run state; the resume handshake
+(resumereq clears resumeack, is ignored unless halted, haltreq in the same write
+wins); resethaltreq (clr wins, survives the ndmreset it acts on, not readable,
+soft-reset by dmactive); dmactive (fields written in the access that raises it
+are discarded); abstract cmderr gating on "hart not halted"; SBA on a halted OR
+running hart, autoincrement + readondata chaining, sbbusyerror/sberror gating
+and W1C clears. It is simplified elsewhere (single hart, no execution engine,
+abstractcs.busy never set -- as on the RTL, where it is never observable).
+
+Timing is instantaneous by default. Opt-in knobs model a slower target:
+
+* ``resume_latency=N`` -- a resume takes effect only on the (N+1)-th dmstatus
+  read after the resumereq write (hart still halted, resumeack=0 meanwhile);
+  a stepped resume then re-halts with cause=4 and bumps :attr:`steps`.
+* ``sb_busy_ops=N`` -- an accepted SBA access keeps ``sbbusy=1`` for the next N
+  DMI transactions and only then completes (read data lands in sbdata0,
+  autoincrement applies). An sbaddress0 write, sbdata0 write or sbdata0 read
+  while busy sets ``sbbusyerror`` and is dropped, as on the RTL.
+* ``sb_error_addrs`` -- word addresses whose bus access fails (sberror=2).
 """
 
 from __future__ import annotations
@@ -45,19 +61,47 @@ ST_OK, ST_FAILED = 0, 2
 MASK32 = 0xFFFFFFFF
 
 
+
+_DCSR_RESET = 0x600   # dcsr reset value: stopcount=stoptime=1 (core 1.1.0)
+
 class MockDm:
     """In-memory Debug Module model with a DMI-over-serial byte frontend."""
 
-    def __init__(self, mem=None, rx_fifo_depth=0, trigger_count=0, misa=0):
+    def __init__(self, mem=None, rx_fifo_depth=0, trigger_count=0, misa=0,
+                 rv32e=None, tinfo=True, tdata1_type_warl=True,
+                 resume_latency=0, sb_busy_ops=0, sb_error_addrs=None,
+                 trigger_csrs=True):
         # Sdtrig trigger model (for the core-info probe): tselect is WARL-clamped
         # to [0, trigger_count-1] and tinfo advertises mcontrol6 for live triggers.
         # tdata1/tdata2 are stored PER trigger (indexed by tselect) so a debugger
         # can tell triggers apart -- e.g. read a per-trigger hit0 (tdata1[22]).
+        # tinfo=False models a core without tinfo (access -> cmderr=2);
+        # tdata1_type_warl (default, the aRVern RTL behaviour) makes tdata1.type
+        # read 6 for every live trigger even when disarmed; False reads back the
+        # raw value written (a core whose type field is writable).
+        # trigger_csrs=False models a core built without triggers, as the aRVern RTL
+        # does with DM_TRIGGER_NR=0: the CSRs 0x7A0-0x7A5 are absent (cmderr=3).
         self.trigger_count = trigger_count
+        self._trigger_csrs = bool(trigger_csrs)
         self._tselect = 0
         self._tdata1 = [0] * max(1, trigger_count)
         self._tdata2 = [0] * max(1, trigger_count)
-        self._misa = misa & 0xFFFFFFFF
+        self._tinfo = bool(tinfo)
+        self._tdata1_type_warl = bool(tdata1_type_warl)
+        # misa=None -> misa not implemented (abstract access -> cmderr=2).
+        # rv32e (default: misa.E) decides whether x16..x31 exist, independently
+        # of what misa reports (misa may legally read 0).
+        self._misa = None if misa is None else misa & 0xFFFFFFFF
+        self._rv32e = bool((self._misa or 0) & (1 << 4)) if rv32e is None else bool(rv32e)
+        # opt-in timing knobs (see module docstring)
+        self.resume_latency = int(resume_latency)
+        self._resume_pending = None   # dmstatus reads left before a resume lands
+        self.steps = 0                # stepped resumes that executed (re-halted cause=4)
+        self.sb_busy_ops = int(sb_busy_ops)
+        self.sb_error_addrs = {a & ~0x3 for a in (sb_error_addrs or ())}
+        self._op = 0                  # DMI transaction counter (SBA busy timing)
+        self._sb_busy_until = -1      # sbbusy=1 while _op <= this
+        self._sb_done = None          # completion of the in-flight SBA access
         # DTM-local state (not part of the DM). rx_fifo_depth is advertised in
         # DTMSTS[15:8] so the host can size its request-pipelining window; the
         # default 0 models a DTM without the RX FIFO (host falls back to window
@@ -78,7 +122,7 @@ class MockDm:
         self._last_cmd = 0    # last Access-Register command (for autoexec replay)
         self.cmderr = 0
         self.gpr = [0] * 32
-        self.csr = {0x7B0: 0, 0x7B1: 0}  # dcsr, dpc
+        self.csr = {0x7B0: _DCSR_RESET, 0x7B1: 0}  # dcsr (stopcount/stoptime reset 1), dpc
 
         # SBA state
         self.sb_readonaddr = 0
@@ -103,8 +147,63 @@ class MockDm:
     def _sb_size(self):
         return 1 << self.sb_access  # 32-bit access=2 -> 4 bytes
 
+    # -- opt-in timing ---------------------------------------------------------
+    def _tick(self):
+        """One DMI transaction elapses: complete an SBA access whose busy window
+        has run out (before this transaction observes the engine)."""
+        self._op += 1
+        if self._sb_done is not None and self._op > self._sb_busy_until:
+            done, self._sb_done = self._sb_done, None
+            done()
+
+    def _sb_busy(self):
+        return self._sb_done is not None and self._op <= self._sb_busy_until
+
+    def _sb_no_err(self):
+        return self.sberror == 0 and not self.sbbusyerror
+
+    def _sb_start(self, write, data=0):
+        """Accept a bus access at sbaddress0 (address frozen for the transfer;
+        autoincrement and read data land at completion, as in arv_debug_sba.v)."""
+        a = self.sbaddress0
+
+        def done():
+            if (a & ~0x3) in self.sb_error_addrs:
+                self.sberror = 2             # AHB HRESP error -> sberror=2 (no incr)
+                return
+            if write:
+                self._mem_write(a, data)
+            else:
+                self.sbdata0 = self._mem_read(a)
+            if self.sb_autoincr:
+                self.sbaddress0 = (a + self._sb_size()) & MASK32
+
+        if self.sb_busy_ops <= 0:
+            done()
+        else:
+            self._sb_busy_until = self._op + self.sb_busy_ops
+            self._sb_done = done
+
+    def _do_resume(self):
+        """The hart leaves Debug Mode: resumeack sets; with dcsr.step it executes
+        one instruction (no engine here) and re-halts with cause=4."""
+        self._resume_pending = None
+        self.resumeack = True
+        if self.csr.get(0x7B0, 0) & (1 << 2):
+            self.halted = True
+            self.steps += 1
+            self._set_dcsr_cause(4)          # single-step
+        else:
+            self.halted = False
+
     # -- DMI register read -----------------------------------------------------
     def read_reg(self, addr):
+        self._tick()
+        if addr == DMSTATUS and self._resume_pending is not None:
+            if self._resume_pending > 0:
+                self._resume_pending -= 1    # resume not landed yet: still halted
+            else:
+                self._do_resume()
         if addr == DMSTATUS:
             val = 0x3  # version = 3 (Debug Spec 1.0)
             val |= 1 << 5  # hasresethaltreq
@@ -155,24 +254,24 @@ class MockDm:
         val |= self.sb_readondata << 15
         val |= (self.sberror & 0x7) << 12
         val |= self.sbbusyerror << 22
+        val |= (1 << 21) if self._sb_busy() else 0   # sbbusy
         val |= 32 << 5                      # sbasize = 32
         val |= 0x7                          # sbaccess8/16/32 supported
         return val
 
     def _read_sbdata0(self):
+        # SBA arbitrates for the data port: serviced on a halted OR running hart.
         result = self.sbdata0 & MASK32
-        if self.sb_readondata and self.sberror == 0:
-            if not self.halted:
-                self.sberror = 7  # SBA only serviced while halted (§6)
-            else:
-                # return current value, then fetch the next word
-                self.sbdata0 = self._mem_read(self.sbaddress0)
-                if self.sb_autoincr:
-                    self.sbaddress0 = (self.sbaddress0 + self._sb_size()) & MASK32
+        if self._sb_busy():
+            self.sbbusyerror = 1             # read while busy: stale data, no new access
+            return result
+        if self.sb_readondata and self._sb_no_err():
+            self._sb_start(write=False)      # return current value, fetch the next word
         return result
 
     # -- DMI register write ----------------------------------------------------
     def write_reg(self, addr, data):
+        self._tick()
         data &= MASK32
         if addr == DMCONTROL:
             self._write_dmcontrol(data)
@@ -203,45 +302,79 @@ class MockDm:
         """Model dcsr.cause[8:6] on a halt so the host can read the halt reason."""
         self.csr[0x7B0] = (self.csr.get(0x7B0, 0) & ~(0x7 << 6)) | ((cause & 0x7) << 6)
 
+    def _release_reset(self):
+        """ndmreset deasserted: the hart comes out of reset, halting at the reset
+        vector (cause=5) iff resethaltreq is armed. resethaltreq itself lives in
+        the DM and survives this reset."""
+        self._in_reset = False
+        # The hart reset (ndmreset) resets dcsr like any other hart CSR, so the
+        # ebreak{m,s,u} / step bits a debugger set are lost (arv_csr_debug.v,
+        # hresetn_i). Debuggers must re-arm them after every reset.
+        self.csr[0x7B0] = _DCSR_RESET
+        self.havereset = True
+        self.resumeack = False
+        self._resume_pending = None
+        self.halted = bool(self.resethaltreq)
+        if self.halted:
+            self._set_dcsr_cause(5)          # reset-halt (dcsr.cause=5)
+
+    def _dm_soft_reset(self):
+        """dmactive=0: DM/SBA state held at reset (arv_debug_dm.v sinit)."""
+        self.ndmreset = 0
+        if self._in_reset:
+            self._release_reset()            # ndmreset_q cleared -> hart released
+        self.resethaltreq = False
+        self.resumeack = False
+        self._resume_pending = None
+        self.cmderr = 0
+        self._autoexec = 0
+        self.sb_readonaddr = self.sb_readondata = self.sb_autoincr = 0
+        self.sb_access = 2
+        self.sbaddress0 = self.sbdata0 = 0
+        self.sberror = 0
+        self.sbbusyerror = 0
+
     def _write_dmcontrol(self, data):
-        prev_reset = self._in_reset
+        was_active = self.dmactive
         self.dmactive = data & 1
+        if not self.dmactive:
+            self._dm_soft_reset()
+            return
+        if not was_active:
+            # Fields written in the access that raises dmactive are flushed by
+            # the still-asserted sinit: the debugger must set dmactive alone first.
+            return
+        prev_reset = self._in_reset
         self.ndmreset = (data >> 1) & 1
-        if data & (1 << 3):   # setresethaltreq
-            self.resethaltreq = True
-        if data & (1 << 2):   # clrresethaltreq wins
+        if data & (1 << 2):   # clrresethaltreq wins if both written
             self.resethaltreq = False
-        # ndmreset edge -> hold then release the (non-DM) system
+        elif data & (1 << 3):  # setresethaltreq
+            self.resethaltreq = True
+        # ndmreset level -> hold then release the (non-DM) system
         if self.ndmreset:
             self._in_reset = True
-        elif prev_reset and not self.ndmreset:
-            self._in_reset = False
-            self.havereset = True
-            self.halted = bool(self.resethaltreq)
-            if self.halted:
-                self._set_dcsr_cause(5)      # reset-halt (dcsr.cause=5)
+            self._resume_pending = None
+        elif prev_reset:
+            self._release_reset()
         haltreq = (data >> 31) & 1
         resumereq = (data >> 30) & 1
-        if haltreq and self.dmactive and not self._in_reset:
+        if haltreq and not self._in_reset:
+            if self._resume_pending is not None:
+                self._do_resume()            # the latched resume lands, then halts
             self.halted = True
-            self.resumeack = False           # a new halt clears the prior resume ack
             self._set_dcsr_cause(3)          # haltreq
-        elif resumereq and not haltreq and not self._in_reset:
-            self.resumeack = True            # hart acknowledges the resume
-            # dcsr.step set -> execute one instruction and re-halt (dcsr.cause=4).
-            # The mock has no execution engine, so a stepped resume simply stays
-            # halted, which is what a debugger's step() polls for.
-            if self.csr.get(0x7B0, 0) & (1 << 2):
-                self.halted = True
-                self._set_dcsr_cause(4)      # single-step
-            else:
-                self.halted = False
+        elif resumereq and not haltreq:
+            # A resumereq write clears resumeack whether or not the hart is
+            # halted; the resume itself only happens from a halted hart.
+            self.resumeack = False
+            self._resume_pending = None
+            if self.halted and not self._in_reset:
+                if self.resume_latency > 0:
+                    self._resume_pending = self.resume_latency
+                else:
+                    self._do_resume()
         if data & (1 << 28):  # ackhavereset
             self.havereset = False
-        if not self.dmactive:  # soft reset holds DM state
-            self.cmderr = 0
-            self.sberror = 0
-            self.sbbusyerror = 0
 
     def _exec_command(self, data):
         if self.cmderr:
@@ -263,7 +396,7 @@ class MockDm:
             return  # legal no-op
         if 0x1000 <= regno <= 0x101F:
             idx = regno - 0x1000
-            if self._misa & (1 << 4) and idx >= 16:   # RV32E: x16..x31 absent
+            if self._rv32e and idx >= 16:             # RV32E: x16..x31 absent
                 self.cmderr = 3
             elif write:
                 if idx != 0:
@@ -272,6 +405,8 @@ class MockDm:
                 self.data0 = 0 if idx == 0 else (self.gpr[idx] & MASK32)
         elif regno in (0xC01, 0xC81):  # time/timeh: unsupported via abstract
             self.cmderr = 2
+        elif 0x7A0 <= regno <= 0x7A5 and not self._trigger_csrs:
+            self.cmderr = 3                             # illegal instruction
         elif regno == 0x7A0:  # tselect (WARL: clamp to the available triggers)
             if write:
                 self._tselect = min(self.data0, self.trigger_count - 1) if self.trigger_count else 0
@@ -284,10 +419,17 @@ class MockDm:
                     store[self._tselect] = self.data0 & MASK32
                 else:
                     self.data0 = store[self._tselect] & MASK32
+                    if regno == 0x7A1 and self._tdata1_type_warl:
+                        self.data0 = (self.data0 & 0x0FFFFFFF) | (6 << 28)  # type reads 6
             elif not write:
                 self.data0 = 0
         elif regno == 0x7A4:  # tinfo (RO): advertise mcontrol6 for a live trigger
-            self.data0 = 0x40 if self._tselect < self.trigger_count else 0
+            if not self._tinfo:
+                self.cmderr = 2                         # core without tinfo
+            elif not write:
+                self.data0 = 0x40 if self._tselect < self.trigger_count else 0
+        elif regno == 0x301 and self._misa is None:     # misa not implemented
+            self.cmderr = 2
         elif regno == 0x301 and not write:  # misa reports the configured ISA (WARL)
             self.data0 = self._misa
         elif regno <= 0x0FFF or regno in (0x7B0, 0x7B1):
@@ -312,25 +454,25 @@ class MockDm:
         if data & (1 << 22):     # W1C sbbusyerror
             self.sbbusyerror = 0
 
+    # SBA arbitrates for the core's data port, so every access below is serviced
+    # with the hart halted OR running (arv_debug_sba.v: run state is not part of
+    # can_start). A trigger while busy sets sbbusyerror and is dropped; no new
+    # access starts while sberror or sbbusyerror is set.
     def _write_sbaddress0(self, data):
-        self.sbaddress0 = data & MASK32  # sbaddress0 is R/W regardless of halt
-        if self.sb_readonaddr and self.sberror == 0:
-            if not self.halted:
-                self.sberror = 7  # SBA only serviced while halted (§6)
-                return
-            self.sbdata0 = self._mem_read(self.sbaddress0)
-            if self.sb_autoincr:
-                self.sbaddress0 = (self.sbaddress0 + self._sb_size()) & MASK32
+        if self._sb_busy():
+            self.sbbusyerror = 1             # dropped: address not updated
+            return
+        self.sbaddress0 = data & MASK32
+        if self.sb_readonaddr and self._sb_no_err():
+            self._sb_start(write=False)
 
     def _write_sbdata0(self, data):
-        if self.sberror:
+        if self._sb_busy():
+            self.sbbusyerror = 1             # dropped: no bus write
             return
-        if not self.halted:
-            self.sberror = 7  # SBA only serviced while halted (§6)
-            return
-        self._mem_write(self.sbaddress0, data)
-        if self.sb_autoincr:
-            self.sbaddress0 = (self.sbaddress0 + self._sb_size()) & MASK32
+        self.sbdata0 = data & MASK32
+        if self._sb_no_err():
+            self._sb_start(write=True, data=data)
 
     # -- DMI-over-serial frame frontend ---------------------------------------
     def transact(self, request: bytes) -> bytes:

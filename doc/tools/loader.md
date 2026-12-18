@@ -2,11 +2,11 @@
   <img src="../images/aRVern_light.png" alt="aRVern" width="180">
 </p>
 
-# `arvern-loader` — flash-and-go firmware loader
+# `arvern-loader` — firmware loader
 
-Write a firmware image to the core, verify it, and reset the hart into it — in one
-command. Works over UART, I2C and JTAG; see
-[../adapters.md](../adapters.md) to select yours.
+Writes a firmware image to the target's memory, verifies it and resets the hart into
+it, in one command. It works over UART, I2C and JTAG: see
+[../adapters.md](../adapters.md) for the adapter.
 
 ## Usage
 
@@ -18,10 +18,15 @@ arvern-loader fw.elf --no-verify        # skip the read-back verify (faster)
 arvern-loader fw.elf -b 1000000         # host baud (UART; the DTM auto-measures it)
 ```
 
-- **ELF** files place each segment at its own load address (auto-detected by
-  magic). **Raw binaries** are written at `--addr` (default `0x20000000`).
+- An **ELF** file (recognised by its magic number) is loaded segment by segment at
+  its load addresses, and the hart starts at the ELF **entry point**: after the
+  load, the hart is reset so that the peripherals start from their reset state,
+  then halted, given `e_entry` as its PC, and resumed. With `--no-run` it is left
+  halted with its PC at `e_entry`, without a reset (the peripherals keep their
+  state). A **raw binary** is written at `--addr` (default `0x20000000`); the hart is
+  then reset and runs from the core's reset vector.
 - Transfers are pipelined where the transport allows and show a progress bar
-  (`--no-progress` to silence).
+  (`--no-progress` hides it).
 - ELF loading needs the `[elf]` extra (`pyelftools`); raw-binary loading has no
   extra dependency.
 
@@ -30,26 +35,22 @@ arvern-loader fw.elf -b 1000000         # host baud (UART; the DTM auto-measures
 Add the transport/adapter flags from [../adapters.md](../adapters.md):
 
 ```bash
-arvern-loader --transport i2c --i2c-speed 1000k fw.elf
+arvern-loader --transport i2c --i2c-speed 400k fw.elf
 arvern-loader --transport i2c --adapter ft232h fw.elf
 arvern-loader --transport uart --adapter usb-iss -b 400000 fw.elf
 arvern-loader --transport jtag fw.elf
 ```
-
-`--i2c-speed 1000k` needs the DTM clock at 40 MHz or more (`f_clk ≥ 40·f_SCL`);
-use `400k` otherwise. JTAG and I2C over an FT232H need no serial port; `-p
-ftdi://…` picks an FT232H when several are attached.
 
 ## Key options
 
 | Option | Meaning |
 |--------|---------|
 | `--addr ADDR` | load address for a raw binary (ignored for ELF; default `0x20000000`) |
-| `--no-run` | leave the hart halted after loading (default is reset & run) |
+| `--no-run` | leave the hart halted after loading, with its PC at the ELF entry point |
 | `--no-verify` | skip the read-back verification pass |
 | `--no-progress` | no progress bar |
 | `-b/--baud` | host baud (UART) |
-| `--break-baud` | baud of the UART break re-arm frame (default 300 = a 30 ms break; lower it for a DTM clock below ~35 MHz) |
+| `--break-baud` | baud rate of the UART break (default 300: a 30 ms break; lower it for a DTM clock below about 35 MHz) |
 | `--slow` | disable FTDI fast mode (standard VCP driver) |
 | `-t/--timeout` | per-operation timeout, seconds |
 | `-v` / `-vv` | verbose / raw-frame logging (UART links) |
@@ -59,16 +60,17 @@ See `arvern-loader --help` for the complete list.
 
 ## In a Makefile
 
-The aRVern example apps for the DE0-Nano-SoC reference board (whose default build
-is JTAG: `DTM_TYPE=0`, with `PMP_NR=4`) wire the loader into `make` targets, one per
-link — a handy template:
+The example apps of the DE0-Nano-SoC board in `arvern-soc` call the loader from
+`make` targets, one per link:
 
 ```make
 run-uart:        ; arvern-loader $(PORT_ARG) $(BAUD_ARG) $<
 run-uart-usbiss: ; arvern-loader --transport uart --adapter usb-iss $(BAUD_ARG) $<
-run-i2c:         ; arvern-loader --transport i2c --i2c-addr 0x30 --i2c-speed 1000k $<
+run-i2c:         ; arvern-loader --transport i2c --i2c-addr 0x30 --i2c-speed 400k $<
 ```
 
-(See the [leds example's Makefile](https://github.com/Arvern-Silicon/arvern-soc/blob/main/fpga/alteral_de0_nano_soc/software/apps/leds/Makefile)
-in arvern-soc.) Keep the USB-ISS UART baud modest
-(≤ ~400 000) — see the gotchas in [../adapters.md](../adapters.md).
+The default target, `run`, is `run-jtag`, which passes `--transport jtag --jtag-freq
+$(JTAG_FREQ)`; the serial targets above need a build with the matching `DTM_TYPE`.
+See the [`demo_leds` Makefile](https://github.com/Arvern-Silicon/arvern-soc/blob/main/fpga/alteral_de0_nano_soc/software/apps/demo_leds/Makefile)
+in `arvern-soc`. Keep the USB-ISS UART baud rate at or below about 400 000 (see
+[../adapters.md](../adapters.md)).

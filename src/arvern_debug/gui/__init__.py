@@ -60,6 +60,10 @@ def main(argv=None) -> int:
                         dest="jtag_freq", metavar="HZ",
                         help="pre-select the JTAG TCK frequency in Hz "
                              "(for --transport jtag; e.g. 15e6)")
+    parser.add_argument("--break-baud", type=int, default=300, dest="break_baud",
+                        metavar="BAUD",
+                        help="baud of the auto-baud break on a UART link (the break "
+                             "lasts 9/BAUD s; default 300, about 30 ms)")
     args = parser.parse_args(argv)
 
     import logging
@@ -87,7 +91,8 @@ def main(argv=None) -> int:
     transport = link_key(args.transport, args.adapter)
     win = MainWindow(image=args.image, port=args.port, baud=args.baud,
                      transport=transport, i2c_addr=args.i2c_addr,
-                     i2c_speed=args.i2c_speed, jtag_freq=args.jtag_freq)
+                     i2c_speed=args.i2c_speed, jtag_freq=args.jtag_freq,
+                     break_baud=args.break_baud)
     win.show()
     return app.exec()
 

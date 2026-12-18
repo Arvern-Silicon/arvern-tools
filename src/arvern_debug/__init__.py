@@ -40,7 +40,7 @@ from .errors import (
 from .target import Target
 from .transport import Transport, UartTransport
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "Target",

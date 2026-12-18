@@ -22,9 +22,14 @@ those tasks are the reference this module reimplements. Notable aRVern traits:
   abstract Access-Register command, which is only valid **while the hart is
   halted**. Memory goes via SBA, which arbitrates for the core's data AHB port
   and therefore works on a **halted or running** hart.
-* Over serial, DMI ``busy`` is hidden (the DTM holds the response), but the
-  DM's own ``abstractcs.busy`` / ``sbcs.sbbusy`` are polled here with a
-  wall-clock timeout -- never fixed sim-style delays.
+* Over serial, DMI ``busy`` is hidden (the DTM holds the response until the
+  DMI/APB access completes). That does NOT cover the background AHB transfer an
+  SBA access starts: the triggering DMI write returns immediately and
+  ``sbcs.sbbusy`` covers the bus cycle. SBA ops therefore check ``sbbusy`` in
+  the same SBCS read that checks ``sberror`` (no extra round-trip when the bus
+  keeps up) and redo an access in a polled mode if it collided with a busy
+  engine (``sbbusyerror``). Polls use a wall-clock timeout -- never fixed
+  sim-style delays.
 """
 
 from __future__ import annotations
@@ -133,7 +138,7 @@ _SBERR_TEXT = {
     2: "address (AHB HRESP error)",
     3: "alignment",
     4: "unsupported size",
-    7: "other (SBA attempted while hart running?)",
+    7: "other",
 }
 
 # -- Sdtrig trigger CSRs (Debug Spec 1.0) -------------------------------------
@@ -307,20 +312,23 @@ class DebugModule:
 
     # -- low-level poll helper -------------------------------------------------
     def _poll(self, addr: int, mask: int, want_set: bool, what: str, timeout=None):
-        """Poll DMI register ``addr`` until ``(val & mask)`` matches, or timeout.
+        """Poll DMI register ``addr`` until ALL bits of ``mask`` are set
+        (``want_set``) or all are clear, or timeout. A multi-bit mask therefore
+        waits for every bit in ONE read (e.g. ``allresumeack | allhalted``).
 
         ``timeout`` overrides :attr:`timeout` for this poll (e.g. the shorter
         step re-halt bound). Returns the last-read value; raises
         :class:`DmError` on timeout.
         """
         to = self.timeout if timeout is None else timeout
+        want = mask if want_set else 0
         deadline = time.monotonic() + to
         val = self.dmi.read(addr)
         polls = 1
-        while (bool(val & mask) != want_set) and (time.monotonic() < deadline):
+        while ((val & mask) != want) and (time.monotonic() < deadline):
             val = self.dmi.read(addr)
             polls += 1
-        if bool(val & mask) != want_set:
+        if (val & mask) != want:
             raise DmError(
                 f"timeout waiting for {what} (reg 0x{addr:02x} last=0x{val:08x}, "
                 f"{polls} polls, {to}s)"
@@ -330,8 +338,11 @@ class DebugModule:
 
     # -- run control -----------------------------------------------------------
     def activate(self) -> None:
-        """Assert ``dmactive`` (lift the DM soft-reset)."""
+        """Assert ``dmactive`` (lift the DM soft-reset) and wait until it reads
+        back 1. Debug Spec 1.0 / aRVern: other dmcontrol fields written in the
+        access that raises ``dmactive`` are discarded, so it goes first, alone."""
         self.dmi.write(DMCONTROL, DMCTL_DMACTIVE)
+        self._poll(DMCONTROL, DMCTL_DMACTIVE, True, "DM activation (dmactive)")
 
     def dmstatus(self) -> int:
         return self.dmi.read(DMSTATUS)
@@ -395,8 +406,13 @@ class DebugModule:
         armed the hart can resume and re-halt at another trigger faster than a DMI
         poll can ever observe the running state. ``resumeack`` still confirms the
         resume happened; a subsequent breakpoint halt is picked up by polling.
+
+        A hart that is not halted is left alone (no-op): the DM ignores resumereq
+        then and never sets ``resumeack``, so waiting for it would only time out.
         """
         self.dmi.write(DMCONTROL, DMCTL_DMACTIVE)  # drop haltreq
+        if not self.is_halted():
+            return                                 # already running (or in reset)
         self.dmi.write(DMCONTROL, DMCTL_DMACTIVE | DMCTL_RESUMEREQ)
         self._poll(DMSTATUS, DMST_ALLRESUMEACK, True, "hart resume (resumeack)")
 
@@ -413,14 +429,23 @@ class DebugModule:
         self.dmi.write(DMCONTROL, DMCTL_DMACTIVE)
 
     def reset(self) -> None:
-        """Reset the system (ndmreset) and let it run."""
+        """Reset the system (ndmreset) and let it run.
+
+        Clears ``resethaltreq`` first: the DM keeps it across resets (and across
+        sessions), so a stale request from an earlier reset-halt would otherwise
+        stop the hart at the reset vector."""
+        self.clr_resethaltreq()
         self.ndmreset_pulse()
 
     def reset_halt(self) -> None:
-        """Reset-halt: arm resethaltreq, pulse ndmreset, wait ``allhalted``."""
+        """Reset-halt: arm resethaltreq, pulse ndmreset, wait ``allhalted``,
+        then disarm resethaltreq so later resets run normally."""
         self.set_resethaltreq()
-        self.ndmreset_pulse()
-        self._poll(DMSTATUS, DMST_ALLHALTED, True, "reset-halt (allhalted)")
+        try:
+            self.ndmreset_pulse()
+            self._poll(DMSTATUS, DMST_ALLHALTED, True, "reset-halt (allhalted)")
+        finally:
+            self.clr_resethaltreq()
 
     def ack_havereset(self) -> None:
         """Clear the sticky ``havereset`` flags."""
@@ -464,7 +489,12 @@ class DebugModule:
         wait for the re-halt.
 
         Returns True if the instruction had to be **force-halted** -- i.e. it was
-        a WFI that slept instead of retiring. During a ``stepie=0`` step the core
+        a WFI that slept instead of retiring.
+
+        The re-halt poll waits for ``allresumeack`` AND ``allhalted`` in the same
+        dmstatus read: ``allhalted`` alone is still 1 before the resume takes
+        effect, while the resumereq write clears ``resumeack`` -- so both set
+        means the step really ran and re-halted, at no extra round-trip. During a ``stepie=0`` step the core
         masks interrupts, so a WFI is never woken by its IRQ and never completes;
         we time out the re-halt poll and pull the hart out with ``haltreq`` (which
         lands at WFI+4). The caller uses this flag to STOP a range-step rather
@@ -474,20 +504,40 @@ class DebugModule:
         instruction re-halts within a poll or two, so ``forced`` is False."""
         self.dmi.write(DMCONTROL, DMCTL_DMACTIVE | DMCTL_RESUMEREQ)
         try:
-            self._poll(DMSTATUS, DMST_ALLHALTED, True, "single-step re-halt",
-                       timeout=self.step_timeout)
+            self._poll(DMSTATUS, DMST_ALLRESUMEACK | DMST_ALLHALTED, True,
+                       "single-step re-halt", timeout=self.step_timeout)
             return False
         except DmError:
             self.dmi.write(DMCONTROL, DMCTL_DMACTIVE | DMCTL_HALTREQ)
-            self._poll(DMSTATUS, DMST_ALLHALTED, True, "single-step forced halt")
+            try:
+                self._poll(DMSTATUS, DMST_ALLHALTED, True, "single-step forced halt")
+            finally:
+                self.dmi.write(DMCONTROL, DMCTL_DMACTIVE)   # drop the haltreq level
             return True
 
     def _step_disarm(self, orig_dcsr: int) -> None:
         """Restore ``dcsr.step`` to its pre-arm value (only touches HW if it was
-        clear before arming). Requires the hart halted."""
-        if self.is_halted() and not (orig_dcsr & (1 << 2)):
-            dcsr = self.read_csr(REGNO_DCSR)
-            self.write_csr(REGNO_DCSR, dcsr & ~(1 << 2))
+        clear before arming).
+
+        Needs a halted hart (abstract CSR access). If the hart is not halted --
+        e.g. the forced halt in :meth:`_step_pulse` timed out -- halt it first:
+        leaving ``dcsr.step`` armed would make the next resume run one
+        instruction and stop with cause=step. Raises :class:`DmError` if the hart
+        cannot be halted (``dcsr.step`` may then still be set)."""
+        if orig_dcsr & (1 << 2):
+            return                                  # step was set before arming
+        if not self.is_halted():
+            try:
+                self.halt()
+            except DmError as exc:
+                raise DmError(
+                    f"cannot halt the hart to clear dcsr.step ({exc}); dcsr.step "
+                    "may still be set, so the next resume could stop after one "
+                    "instruction") from exc
+            finally:
+                self.dmi.write(DMCONTROL, DMCTL_DMACTIVE)   # drop the haltreq level
+        dcsr = self.read_csr(REGNO_DCSR)
+        self.write_csr(REGNO_DCSR, dcsr & ~(1 << 2))
 
     def step_range(self, in_range, interrupted=None, max_steps=1 << 20,
                    is_wfi=None) -> int:
@@ -565,15 +615,37 @@ class DebugModule:
     def gpr_count(self) -> int:
         """Implemented integer registers: 16 on RV32E (misa.E), else 32.
 
-        Cached once misa has been read; a failed read (hart not halted) answers
-        32 without caching, so the next halted call retries."""
+        ``misa`` may legally read 0 or be unsupported (cmderr=2/3). Then x16 is
+        probed once: cmderr=3 (exception) means it does not exist -> RV32E. The
+        answer is cached once definitive; a transient failure (hart not halted,
+        link error) answers 32 without caching, so the next halted call retries."""
         if self._gpr_count is None:
             try:
-                misa = self.read_csr(MISA)
+                try:
+                    misa = self.read_csr(MISA)
+                except AbstractError as exc:
+                    if exc.cmderr not in (2, 3):
+                        raise
+                    misa = 0                        # misa not implemented
+                if misa:
+                    self._gpr_count = 16 if misa & MISA_E else 32
+                else:
+                    self._gpr_count = self._probe_x16()
             except ArvernDebugError:
                 return 32
-            self._gpr_count = 16 if misa & MISA_E else 32
         return self._gpr_count
+
+    def _probe_x16(self) -> int:
+        """Probe x16 directly (misa is 0/unreadable): 16 if it faults with
+        cmderr=3 (absent register, RV32E), 32 if it reads. Other errors propagate
+        (not definitive)."""
+        try:
+            self._access_register(REGNO_GPR_BASE + 16, write=False)
+        except AbstractError as exc:
+            if exc.cmderr == 3:
+                return 16
+            raise
+        return 32
 
     def read_gpr(self, n: int) -> int:
         """Read integer register x``n`` (0..31); an absent RV32E register reads 0."""
@@ -615,9 +687,16 @@ class DebugModule:
         if self._autoexec_ok:
             try:
                 return self._read_gprs_stream(count) + pad
-            except ArvernDebugError:
-                self._autoexec_ok = False          # give up the fast path, stay correct
-                self.dmi.write(ABSTRACTAUTO, 0)    # make sure autoexec is off
+            except ArvernDebugError as exc:
+                # Only "not supported"/"exception" says the core can't stream;
+                # a hart that isn't halted (cmderr=4) or a link hiccup is
+                # transient and must not disable the fast path for the session.
+                if isinstance(exc, AbstractError) and exc.cmderr in (2, 3):
+                    self._autoexec_ok = False
+                try:
+                    self.dmi.write(ABSTRACTAUTO, 0)    # make sure autoexec is off
+                except ArvernDebugError:
+                    pass
         return [self.read_gpr(n) for n in range(count)] + pad
 
     def _read_gprs_pipelined(self, count: int = 32) -> list:
@@ -647,15 +726,16 @@ class DebugModule:
                 cmderr=(cs >> 8) & 0x7)
         return out
 
-    def _probe_autoexec(self) -> bool:
-        """True iff abstractauto.autoexecdata0 is a live writable bit."""
+    def _probe_autoexec(self):
+        """True iff abstractauto.autoexecdata0 is a live writable bit; None
+        (undecided, re-probed next time) if the probe hit a link error."""
         try:
             self.dmi.write(ABSTRACTAUTO, AUTOEXECDATA0)
             ok = bool(self.dmi.read(ABSTRACTAUTO) & AUTOEXECDATA0)
             self.dmi.write(ABSTRACTAUTO, 0)
             return ok
         except ArvernDebugError:
-            return False
+            return None
 
     def _read_gprs_stream(self, count: int = 32) -> list:
         """Stream x0..x(count-1) via autoexec + post-increment.
@@ -697,16 +777,43 @@ class DebugModule:
         Walks ``tselect`` and checks ``tinfo``: a real trigger exists at index i
         when ``tselect`` accepts i and ``tinfo`` advertises a type above 0. That
         distinguishes a genuine 1-trigger core from a trigger-less one (whose CSR
-        bank reads 0). Restores ``tselect`` to 0.
+        bank reads 0). A core without ``tinfo`` (cmderr=2) is probed through
+        ``tdata1.type`` instead (non-zero = trigger present). A core built without
+        triggers (``DM_TRIGGER_NR=0``) has no trigger CSRs at all: ``tselect``
+        itself faults (cmderr=2/3) and the count is 0. Restores ``tselect`` to 0,
+        also on error.
         """
+        try:
+            self.write_csr(TSELECT, 0)
+        except AbstractError as exc:
+            if exc.cmderr in (2, 3):
+                return 0                            # no trigger CSRs in this build
+            raise
         n = 0
-        for i in range(8):
-            self.write_csr(TSELECT, i)
-            if self.read_csr(TSELECT) != i:
-                break
-            if (self.read_csr(TINFO) & 0xFFFE) == 0:
-                break
-            n += 1
+        use_tinfo = True
+        try:
+            for i in range(8):
+                self.write_csr(TSELECT, i)
+                if self.read_csr(TSELECT) != i:
+                    break
+                if use_tinfo:
+                    try:
+                        present = (self.read_csr(TINFO) & 0xFFFE) != 0
+                    except AbstractError as exc:
+                        if exc.cmderr != 2:
+                            raise
+                        use_tinfo = False           # no tinfo: fall back to tdata1.type
+                if not use_tinfo:
+                    present = (self.read_csr(TDATA1) >> 28) != 0
+                if not present:
+                    break
+                n += 1
+        except BaseException:
+            try:
+                self.write_csr(TSELECT, 0)
+            except ArvernDebugError:
+                pass                                # keep the original error
+            raise
         self.write_csr(TSELECT, 0)
         return n
 
@@ -806,22 +913,51 @@ class DebugModule:
         )
         self.dmi.write(SBCS, val)
 
-    def _sba_wait_idle(self) -> int:
-        val = self._poll(SBCS, SBCS_SBBUSY, False, "SBA idle (sbbusy)")
-        return val
+    def _sba_wait_idle(self, cs=None, addr=None) -> int:
+        """Return an SBCS value with ``sbbusy=0``. ``cs`` is an SBCS value the
+        caller already read: when it is idle no DMI op is spent at all; else SBCS
+        is polled until idle. A stuck ``sbbusy`` raises :class:`SbaError` -- on
+        aRVern that means the access never got the data bus (hart wedged on a
+        slave that never returns HREADY)."""
+        if cs is not None and not (cs & SBCS_SBBUSY):
+            return cs
+        try:
+            return self._poll(SBCS, SBCS_SBBUSY, False, "SBA idle (sbbusy)")
+        except DmError as exc:
+            where = f" at 0x{addr:08x}" if addr is not None else ""
+            raise SbaError(
+                f"SBA access{where} never completed: {exc} -- the system bus "
+                "stalled (hart wedged on a slave that never returns HREADY?)",
+                sberror=0,
+            ) from None
 
-    def _sba_check_err(self, addr: int) -> None:
-        cs = self.dmi.read(SBCS)
+    def _sba_settle(self, addr: int, cs=None, redo_on_busy: bool = False) -> bool:
+        """Wait for the SBA engine to go idle, then check the error latches.
+
+        ``cs`` is an SBCS value already read (e.g. the trailing read of a
+        pipelined batch); None reads it here. Raises :class:`SbaError` on
+        ``sberror`` (never retried). If the only fault is ``sbbusyerror`` (a DMI
+        access hit a still-busy engine and was dropped) and ``redo_on_busy`` is
+        set, the latch is cleared and True is returned so the caller redoes the
+        access in the polled mode; otherwise that raises too. Returns False when
+        the access completed cleanly."""
+        if cs is None:
+            cs = self.dmi.read(SBCS)
+        cs = self._sba_wait_idle(cs, addr)
         sberr = (cs & SBCS_SBERROR_MASK) >> SBCS_SBERROR_SHIFT
         busyerr = bool(cs & SBCS_SBBUSYERROR)
-        if sberr or busyerr:
-            self.dmi.write(SBCS, SBCS_SBERROR_MASK | SBCS_SBBUSYERROR)  # W1C
-            raise SbaError(
-                f"SBA error at 0x{addr:08x}: sberror={sberr} "
-                f"({_SBERR_TEXT.get(sberr, '?')})"
-                + (" +sbbusyerror" if busyerr else ""),
-                sberror=sberr,
-            )
+        if not (sberr or busyerr):
+            return False
+        self.dmi.write(SBCS, SBCS_SBERROR_MASK | SBCS_SBBUSYERROR)  # W1C
+        if busyerr and not sberr and redo_on_busy:
+            _log.debug("SBA at 0x%08x collided with sbbusy; redoing polled", addr)
+            return True
+        raise SbaError(
+            f"SBA error at 0x{addr:08x}: sberror={sberr} "
+            f"({_SBERR_TEXT.get(sberr, '?')})"
+            + (" +sbbusyerror" if busyerr else ""),
+            sberror=sberr,
+        )
 
     def sba_read32(self, addr: int) -> int:
         """Read one 32-bit word at ``addr`` via System Bus Access.
@@ -829,41 +965,34 @@ class DebugModule:
         Pipelines the four frames (SBCS setup, address write that triggers the
         read, data read, error check) into ONE DMI batch when the FIFO allows --
         so a single-word read (GDB does many per stop for variables/watch/
-        disassembly) pays link latency once instead of ~5 times. No separate
-        ``sbbusy`` idle poll: over serial the SBDATA0 response is held until the
-        bus fetch completes (same contract as :meth:`read_mem_block`), so the
-        round-trip *is* the wait; ``sberror`` latches and the trailing SBCS read
-        catches any fault."""
+        disassembly) pays link latency once instead of ~5 times. The DM does not
+        hold the DMI response while the bus fetch runs, but over a serial link
+        the next frame arrives long after a normal fetch completes. If it did not
+        (slow slave, data port busy with the running hart), the SBDATA0 read hit
+        a busy engine: the trailing SBCS read shows ``sbbusyerror`` and the word
+        is re-read in the polled mode below. ``sberror`` latches and raises."""
         sbcs = SBCS_SBREADONADDR | ((SBACCESS_32 & 0x7) << SBCS_SBACCESS_SHIFT)
-        # Single-word SBA re-arms sbcs and triggers+reads in a tight 4-op batch
-        # that assumes the serial "held response" contract (bus op done before the
-        # next frame). JTAG can't hold, so it advertises single_sba_pipeline=False
-        # and takes the per-op path below. Bulk (read/write_mem_block) still
+        # Single-word SBA re-arms sbcs and triggers+reads in a tight 4-op batch.
+        # JTAG has no serial-frame gap, so it advertises single_sba_pipeline=False
+        # and always takes the polled path. Bulk (read/write_mem_block) still
         # pipelines -- its autoincrement chaining keeps the bus fed.
         if self.pipeline_window >= 4 and getattr(
                 self.dmi.transport, "single_sba_pipeline", True):
             res = self.dmi.xfer_many([
                 (SBCS, OP_WRITE, sbcs),
                 (SBADDRESS0, OP_WRITE, addr),   # readonaddr=1 -> triggers the read
-                (SBDATA0, OP_READ),             # response held until the fetch completes
-                (SBCS, OP_READ),                # -> sberror / sbbusyerror
+                (SBDATA0, OP_READ),             # normally after the fetch completed
+                (SBCS, OP_READ),                # -> sbbusy / sberror / sbbusyerror
             ])
             data, cs = res[2][1], res[3][1]
-        else:
-            self.dmi.write(SBCS, sbcs)
-            self.dmi.write(SBADDRESS0, addr)
-            data = self.dmi.read(SBDATA0)
-            cs = self.dmi.read(SBCS)
-        sberr = (cs & SBCS_SBERROR_MASK) >> SBCS_SBERROR_SHIFT
-        if sberr or (cs & SBCS_SBBUSYERROR):
-            self.dmi.write(SBCS, SBCS_SBERROR_MASK | SBCS_SBBUSYERROR)  # W1C
-            raise SbaError(
-                f"SBA error at 0x{addr:08x}: sberror={sberr} "
-                f"({_SBERR_TEXT.get(sberr, '?')})"
-                + (" +sbbusyerror" if cs & SBCS_SBBUSYERROR else ""),
-                sberror=sberr,
-            )
-        return data
+            if not self._sba_settle(addr, cs, redo_on_busy=True):
+                return data
+        # Polled: same 4 ops when the bus keeps up -- the SBCS read that checks
+        # sberror also confirms sbbusy=0 before SBDATA0 is read.
+        self.dmi.write(SBCS, sbcs)
+        self.dmi.write(SBADDRESS0, addr)
+        self._sba_settle(addr)
+        return self.dmi.read(SBDATA0)
 
     def sba_write32(self, addr: int, data: int) -> None:
         """Write one 32-bit word ``data`` to ``addr`` via System Bus Access.
@@ -871,38 +1000,26 @@ class DebugModule:
         Pipelines the four frames (SBCS setup, address, data-that-triggers-the-
         write, error check) into ONE DMI batch when the FIFO allows -- GDB plants
         and restores software breakpoints with single-word writes on every step,
-        so this pays link latency once instead of ~5 times. No ``sbbusy`` idle
-        poll: over serial the SBDATA0-write response is held until the bus write
-        completes (same contract as :meth:`sba_read32` / :meth:`read_mem_block`)."""
+        so this pays link latency once instead of ~5 times. If the trailing SBCS
+        read still shows ``sbbusy`` (the bus write is in flight), SBCS is polled
+        until idle so a late ``sberror`` is reported here, not on the next access.
+        A write dropped by ``sbbusyerror`` never reached the bus, so it is redone
+        (polled) without risk of a double write."""
         sbcs = (SBACCESS_32 & 0x7) << SBCS_SBACCESS_SHIFT
-        # Single-word SBA re-arms sbcs and triggers+reads in a tight 4-op batch
-        # that assumes the serial "held response" contract (bus op done before the
-        # next frame). JTAG can't hold, so it advertises single_sba_pipeline=False
-        # and takes the per-op path below. Bulk (read/write_mem_block) still
-        # pipelines -- its autoincrement chaining keeps the bus fed.
         if self.pipeline_window >= 4 and getattr(
                 self.dmi.transport, "single_sba_pipeline", True):
             res = self.dmi.xfer_many([
                 (SBCS, OP_WRITE, sbcs),
                 (SBADDRESS0, OP_WRITE, addr),
                 (SBDATA0, OP_WRITE, data),      # sbdata0 write -> triggers the bus write
-                (SBCS, OP_READ),                # -> sberror / sbbusyerror
+                (SBCS, OP_READ),                # -> sbbusy / sberror / sbbusyerror
             ])
-            cs = res[3][1]
-        else:
-            self._sbcs_write(access=SBACCESS_32)
-            self.dmi.write(SBADDRESS0, addr)
-            self.dmi.write(SBDATA0, data)
-            cs = self.dmi.read(SBCS)
-        sberr = (cs & SBCS_SBERROR_MASK) >> SBCS_SBERROR_SHIFT
-        if sberr or (cs & SBCS_SBBUSYERROR):
-            self.dmi.write(SBCS, SBCS_SBERROR_MASK | SBCS_SBBUSYERROR)  # W1C
-            raise SbaError(
-                f"SBA error at 0x{addr:08x}: sberror={sberr} "
-                f"({_SBERR_TEXT.get(sberr, '?')})"
-                + (" +sbbusyerror" if cs & SBCS_SBBUSYERROR else ""),
-                sberror=sberr,
-            )
+            if not self._sba_settle(addr, res[3][1], redo_on_busy=True):
+                return
+        self._sbcs_write(access=SBACCESS_32)
+        self.dmi.write(SBADDRESS0, addr)
+        self.dmi.write(SBDATA0, data)
+        self._sba_settle(addr)
 
     def read_mem_block(self, addr: int, nwords: int, progress=None) -> list:
         """Read ``nwords`` 32-bit words starting at ``addr`` (word-aligned).
@@ -921,11 +1038,14 @@ class DebugModule:
         each batch (and once at completion) so a caller can drive a progress bar
         for the whole block from within this single op.
 
-        No per-word ``sbbusy`` poll or ``sberror`` read: the DMI-over-serial
-        response for each SBDATA0 read is held until the bus fetch completes (busy
-        is hidden over the link), so the round-trip *is* the wait, and
-        ``sberror``/``sbbusyerror`` latch so a single end-of-block check catches
-        any failure anywhere in the block.
+        No per-word ``sbbusy`` poll: over a serial link each fetch normally
+        completes before the next frame arrives. ``sberror``/``sbbusyerror``
+        latch (and stop the chain), so one end-of-block check catches any fault.
+        ``sberror`` raises. ``sbbusyerror`` -- a read that hit a still-busy
+        engine (slow slave, data port busy with the running hart) and returned
+        stale data -- clears the latch and re-reads the whole block in a polled
+        mode from ``addr`` (the address rewrite restarts autoincrement, so this is
+        exact; ``progress`` then restarts from 0).
         """
         if nwords <= 0:
             if progress:
@@ -957,21 +1077,42 @@ class DebugModule:
         # Stop chaining so the final sbdata0 read fetches nothing further.
         self._sbcs_write(readonaddr=0, readondata=0, autoincr=1, access=SBACCESS_32)
         out.append(self.dmi.read(SBDATA0))
+        # sticky error latches cover the whole block
+        if self._sba_settle(addr, redo_on_busy=True):
+            return self._read_mem_block_polled(addr, nwords, progress)
         if progress:
             progress(nwords, nwords)
-        self._sba_check_err(addr)  # sticky error latch covers the whole block
+        return out
+
+    def _read_mem_block_polled(self, addr: int, nwords: int, progress=None) -> list:
+        """Slow, exact block read: wait ``sbbusy=0`` before every SBDATA0 read
+        (2 DMI ops per word). Used only after the fast path hit ``sbbusyerror``;
+        the engine is idle and the latches clear on entry."""
+        self._sbcs_write(readonaddr=1, readondata=1, autoincr=1, access=SBACCESS_32)
+        self.dmi.write(SBADDRESS0, addr)                 # fetch word0
+        out = []
+        for i in range(nwords):
+            self._sba_settle(addr)                       # word i fetched (or raise)
+            if i == nwords - 1:                          # don't fetch past the block
+                self._sbcs_write(readonaddr=0, readondata=0, autoincr=1,
+                                 access=SBACCESS_32)
+            out.append(self.dmi.read(SBDATA0))           # word i; chains fetch i+1
+            if progress:
+                progress(len(out), nwords)
         return out
 
     def write_mem_block(self, addr: int, words, progress=None) -> None:
         """Write a sequence of 32-bit ``words`` starting at ``addr``.
 
         Uses ``sbautoincrement`` so it is 1 address write + N data writes, with a
-        single end-of-block error check rather than a per-word ``sbbusy`` poll +
+        single end-of-block check rather than a per-word ``sbbusy`` poll +
         ``sberror`` read. The SBDATA0 writes are streamed in batches of
         ``pipeline_window`` via :meth:`Dmi.xfer_many`, defeating the per-word USB
         read latency on a real link (the window is sized to the DTM RX-FIFO depth
-        so it can never overrun). Correctness rests on the latched
-        sberror/sbbusyerror; see :meth:`read_mem_block`.
+        so it can never overrun). ``sberror`` raises; ``sbbusyerror`` (a write
+        that hit a still-busy engine was dropped, as is every later one) redoes
+        the block in a polled mode from ``addr`` -- rewriting the words that did
+        land with the same values; see :meth:`read_mem_block`.
 
         ``progress``, if given, is called ``progress(done_words, total_words)``
         after each batch (and once at completion).
@@ -992,7 +1133,21 @@ class DebugModule:
             done += len(batch)
             if progress:
                 progress(done, n)
-        self._sba_check_err(addr)  # sticky error latch covers the whole block
+        # sticky error latches cover the whole block (waits out the last write)
+        if self._sba_settle(addr, redo_on_busy=True):
+            self._write_mem_block_polled(addr, words, progress)
+
+    def _write_mem_block_polled(self, addr: int, words, progress=None) -> None:
+        """Slow, exact block write: wait ``sbbusy=0`` after every SBDATA0 write
+        (2 DMI ops per word). Used only after the fast path hit ``sbbusyerror``."""
+        self._sbcs_write(autoincr=1, access=SBACCESS_32)
+        self.dmi.write(SBADDRESS0, addr)
+        n = len(words)
+        for i, w in enumerate(words):
+            self.dmi.write(SBDATA0, w)
+            self._sba_settle(addr)                       # wait + check (or raise)
+            if progress:
+                progress(i + 1, n)
 
     def __repr__(self) -> str:
         return f"DebugModule(dmi={self.dmi!r}, timeout={self.timeout})"

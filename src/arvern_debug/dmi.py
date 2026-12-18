@@ -137,10 +137,20 @@ class Dmi:
         return out
 
     # -- checked register access ----------------------------------------------
+    def _recover(self) -> None:
+        recover = getattr(self.transport, "recover_link", None)
+        if recover is not None:
+            recover()
+
     def read(self, addr: int) -> int:
-        """Read DMI register ``addr``; raise :class:`DmiError` on failure."""
+        """Read DMI register ``addr``; raise :class:`DmiError` on failure.
+
+        Like :meth:`xfer_many`, a failed status first calls the transport's
+        ``recover_link()`` (cleanup only -- the op is NOT retried) so one failure
+        does not poison every later op through a sticky DMI error."""
         status, rdata = self.xfer(addr, OP_READ)
         if status == STATUS_FAILED:
+            self._recover()                 # clear the sticky error; never retry
             raise DmiError(
                 f"DMI read of 0x{addr:02x} failed (status=2)",
                 addr=addr, op=OP_READ, status=status,
@@ -151,6 +161,7 @@ class Dmi:
         """Write ``data`` to DMI register ``addr``; raise on failure."""
         status, _ = self.xfer(addr, OP_WRITE, data)
         if status == STATUS_FAILED:
+            self._recover()                 # clear the sticky error; never retry
             raise DmiError(
                 f"DMI write of 0x{data:08x} to 0x{addr:02x} failed (status=2)",
                 addr=addr, op=OP_WRITE, status=status,

@@ -309,15 +309,16 @@ def test_sba_word_roundtrip():
     assert dm.sba_read32(0x20000000) == 0x11223344
 
 
-def test_sba_requires_halt():
-    # SBA is only serviced while halted; a running-hart access -> sberror=7 (§6).
+def test_sba_works_while_running():
+    # aRVern SBA arbitrates for the data AHB port, so it is serviced on a RUNNING
+    # hart too (arv_debug_sba.v: run state is not part of can_start).
     dm = make_dm()
     assert not dm.is_halted()
-    with pytest.raises(SbaError) as ei:
-        dm.sba_read32(0x20000000)
-    assert ei.value.sberror == 7
-    with pytest.raises(SbaError):
-        dm.sba_write32(0x20000000, 0xDEAD)
+    dm.sba_write32(0x20000000, 0xDEAD)
+    assert dm.sba_read32(0x20000000) == 0xDEAD
+    dm.write_mem_block(0x20000010, [1, 2, 3])
+    assert dm.read_mem_block(0x20000010, 3) == [1, 2, 3]
+    assert not dm.is_halted()
 
 
 def test_sba_block_roundtrip():
@@ -405,7 +406,7 @@ def test_trigger_count_and_program():
     assert dm.read_csr(0x7A1) == MCONTROL6_EXEC_BP  # tdata1 = execute mcontrol6
 
     dm.clear_trigger(0)
-    assert dm.read_csr(0x7A1) == 0                # disabled
+    assert dm.read_csr(0x7A1) & 0x0FFFFFFF == 0   # disabled (type is WARL, reads 6)
 
 
 def test_napot_region_and_watchpoint_tdata():
@@ -499,6 +500,25 @@ def test_trigger_count_zero_when_absent():
     dm.connect()
     dm.halt()
     assert dm.trigger_count() == 0
+
+
+def test_trigger_count_zero_when_trigger_csrs_fault():
+    # DM_TRIGGER_NR=0: tselect does not exist, the access itself faults (cmderr=3).
+    dm = DebugModule.over(LoopbackTransport(MockDm(trigger_csrs=False)))
+    dm.connect()
+    dm.halt()
+    with pytest.raises(AbstractError):
+        dm.read_csr(0x7A0)
+    assert dm.trigger_count() == 0
+    dm.enable_ebreak_debug()                             # later accesses still work
+
+
+def test_trigger_count_running_hart_still_raises():
+    dm = DebugModule.over(LoopbackTransport(MockDm(trigger_csrs=False)))
+    dm.connect()
+    with pytest.raises(AbstractError) as exc:
+        dm.trigger_count()
+    assert exc.value.cmderr == 4
 
 
 # -- Target byte API ----------------------------------------------------------

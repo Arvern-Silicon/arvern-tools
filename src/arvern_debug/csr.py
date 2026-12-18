@@ -194,7 +194,7 @@ def marv_cfg_fields(value):
     """aRVern ``marv_cfg`` (0xFFF) -> list of ``(label, text)``.
 
     Build-configuration discovery word. One semantic owner per nibble, so the raw
-    hex is readable: digit 7 = reserved, 6 = C level, 5 = B level, 4 = mul/div,
+    hex is readable: digit 7 = system flags, 6 = C level, 5 = B level, 4 = mul/div,
     3 = HPM count, 2 = trigger count, 1 = PMP + microarch, 0 = presence flags.
 
     Meaningful only when ``marchid`` identifies the core as aRVern: a core without
@@ -226,6 +226,7 @@ def marv_cfg_fields(value):
         ("S+U modes",      yn(bit(2))),
         ("External debug", yn(bit(1))),
         ("Custom CSR",     yn(bit(0))),
+        ("Cache sideband", yn(bit(28))),
     ]
 
 

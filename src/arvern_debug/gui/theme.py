@@ -252,6 +252,11 @@ def stylesheet() -> str:
     QCheckBox::indicator {{ border: 1px solid {BORDER}; border-radius: 3px;
                             background: {BG3}; }}
     QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+    /* item-view check boxes (watch table Live): the native macOS style draws none
+       once the items are styled, so give them the same look explicitly */
+    QTableWidget::indicator {{ width: 14px; height: 14px; border-radius: 3px;
+                               border: 1px solid {BORDER}; background: {BG3}; }}
+    QTableWidget::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
     QRadioButton::indicator {{ border: 1px solid {BORDER}; border-radius: 7px;
                                background: {BG3}; }}
     QRadioButton::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}

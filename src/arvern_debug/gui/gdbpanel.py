@@ -43,6 +43,7 @@ from ..ports import describe_port, list_serial_ports
 from ..target import Target
 from . import theme
 from .links import LINKS, combo_port, link_key, link_port, split_link_key
+from .threads import THREAD_STOP_MS, keep_until_finished
 
 MOCK_PORT = "mock"
 
@@ -64,11 +65,15 @@ class _ServerWorker(QObject):
     trace_line = Signal(str)
     started = Signal()
     stopped = Signal()
+    rtt_detached = Signal()       # a detach (sync or background) has completed
 
     def __init__(self, serial_port, baud, host, tcp_port, trace=False, fast=True,
                  transport="uart", i2c_addr=0x30, i2c_speed="400k",
-                 adapter="auto", jtag_freq=1_000_000):
+                 adapter="auto", jtag_freq=1_000_000, memory_map=None,
+                 break_baud=300):
         super().__init__()
+        self._memory_map = memory_map
+        self._break_baud = break_baud
         self._serial_port = serial_port
         self._baud = baud
         self._jtag_freq = jtag_freq
@@ -87,6 +92,10 @@ class _ServerWorker(QObject):
         # (the same reason set_trace uses a threading.Event). Guard the shared
         # _rtt/_target refs instead.
         self._rtt_guard = threading.Lock()
+        self._detach_thread = None     # background RTT stop, joined before close
+        # Stop can be pressed while run() is still opening the link, before the
+        # GdbServer exists to be told: remember it and honour it once it does.
+        self._stop_req = threading.Event()
         # threading.Event so the checkbox can flip tracing live from the GUI
         # thread while the server runs on this worker thread.
         self.trace_on = threading.Event()
@@ -128,13 +137,15 @@ class _ServerWorker(QObject):
                                    f"{self._jtag_freq/1e6:g} MHz TCK")
             else:
                 target = Target.open_uart(self._serial_port, baud=self._baud,
+                                          break_baud=self._break_baud,
                                           fast=("auto" if self._fast else "off"),
                                           adapter=self._adapter,
                                           log=self.log_line.emit)
                 desc = "UART via USB-ISS" if self._adapter == "usb-iss" else "UART"
                 self.log_line.emit(f"connected: {desc} on {self._serial_port} @ {self._baud} baud")
             self._server = GdbServer(target, self._host, self._tcp_port,
-                                     log=self.log_line.emit, trace=self._emit_trace)
+                                     log=self.log_line.emit, trace=self._emit_trace,
+                                     memory_map=self._memory_map)
             with self._rtt_guard:
                 self._target = target
             # NO auto-attach here. Headless (`--rtt-port`) starts RTT itself
@@ -143,12 +154,19 @@ class _ServerWorker(QObject):
             # Auto-attaching also made a remembered port silently mean "always
             # on", since the field is persisted between launches.
             self.started.emit()
-            self._server.serve_forever()
+            # A stop that arrived while connecting found no server to stop. One
+            # arriving after this check sees self._server and stops it directly.
+            if not self._stop_req.is_set():
+                self._server.serve_forever()
         except Exception as exc:  # noqa: BLE001 - surface, never crash the thread
             self.log_line.emit(f"error: {exc}")
         finally:
             # Stop the RTT poller first: it must not wake to a closed transport.
             self.detach_rtt()
+            with self._rtt_guard:
+                dt = self._detach_thread
+            if dt is not None:
+                dt.join()                        # a GUI-started detach still running
             with self._rtt_guard:
                 self._target = None
             if target is not None:
@@ -158,8 +176,12 @@ class _ServerWorker(QObject):
                     pass
             self.stopped.emit()
 
-    def attach_rtt(self, port: int, addr=None, poll_ms: int = 50) -> bool:
-        """Start the RTT server. Safe to call from the GUI thread."""
+    def attach_rtt(self, port: int, addr=None, poll_ms: int = 50,
+                   host: str = "localhost") -> bool:
+        """Start the RTT server on ``host:port``. Safe to call from the GUI thread.
+
+        ``host`` is the RTT bind address, independent of the GDB listen host:
+        exposing GDB on the network must not silently expose the console too."""
         with self._rtt_guard:
             if self._rtt is not None:
                 return True                      # already attached
@@ -167,7 +189,7 @@ class _ServerWorker(QObject):
                 self.log_line.emit("RTT: not connected")
                 return False
             try:
-                rtt = RttServer(self._target, host=self._host, port=port,
+                rtt = RttServer(self._target, host=host, port=port,
                                 cb_addr=addr, log=self.log_line.emit,
                                 poll_s=max(poll_ms, 1) / 1000.0)
                 rtt.start()
@@ -178,14 +200,38 @@ class _ServerWorker(QObject):
             return True
 
     def detach_rtt(self) -> None:
+        """Stop the RTT server, blocking until its poller has exited."""
         with self._rtt_guard:
             rtt, self._rtt = self._rtt, None
         if rtt is not None:
-            try:
-                rtt.stop()                       # joins its poller thread
-            except Exception:  # noqa: BLE001
-                pass
-            self.log_line.emit("RTT: detached")
+            self._stop_rtt(rtt)
+
+    def detach_rtt_async(self) -> None:
+        """Stop the RTT server off the calling (GUI) thread.
+
+        ``RttServer.stop()`` joins its poller, which can sit waiting on the
+        target lock behind a long GDB packet -- seconds of frozen window if done
+        on the GUI thread. Completion is reported via ``rtt_detached``.
+        """
+        with self._rtt_guard:
+            rtt, self._rtt = self._rtt, None
+            if rtt is not None:
+                # Started under the lock: run()'s teardown reads _detach_thread
+                # under it too, so it never sees an assigned-but-unstarted thread.
+                t = threading.Thread(target=self._stop_rtt, args=(rtt,),
+                                     name="rtt-detach", daemon=True)
+                t.start()
+                self._detach_thread = t
+        if rtt is None:
+            self.rtt_detached.emit()
+
+    def _stop_rtt(self, rtt) -> None:
+        try:
+            rtt.stop()                           # joins its poller thread
+        except Exception:  # noqa: BLE001
+            pass
+        self.log_line.emit("RTT: detached")
+        self.rtt_detached.emit()
 
     @property
     def rtt_attached(self) -> bool:
@@ -193,6 +239,8 @@ class _ServerWorker(QObject):
             return self._rtt is not None
 
     def stop(self):
+        """Ask the server to stop (any thread, any time -- even mid-connect)."""
+        self._stop_req.set()
         if self._server is not None:
             self._server.stop()
 
@@ -209,6 +257,9 @@ class GdbPanel(QMainWindow):
 
         self._thread = None
         self._worker = None
+        self._rtt_host = "localhost"   # RTT bind host (--rtt-port HOST:PORT)
+        self._memory_map = None        # --memory-map regions (no field; CLI only)
+        self._break_baud = 300         # --break-baud (no field; CLI only)
         self._settings = QSettings("aRVern", "gdbserver")
 
         root = QWidget()
@@ -561,6 +612,12 @@ class GdbPanel(QMainWindow):
         # editable once it is up.
         if getattr(args, "rtt_port", 0):
             self.rtt_edit.setText(str(args.rtt_port))
+        if getattr(args, "rtt_host", None):
+            self._rtt_host = args.rtt_host
+        # --memory-map has no field: it describes the SoC, not a session, so it
+        # is taken from the command line as given and applies to every Start.
+        self._memory_map = getattr(args, "memory_map", None)
+        self._break_baud = getattr(args, "break_baud", None) or 300
         if getattr(args, "rtt_addr", None) is not None:
             self.rtt_addr_edit.setText(f"0x{args.rtt_addr:08x}")
         if getattr(args, "rtt_poll", None):
@@ -631,7 +688,9 @@ class GdbPanel(QMainWindow):
                                      transport=transport, i2c_addr=i2c_addr,
                                      i2c_speed=self.i2c_speed_combo.currentText(),
                                      adapter=adapter,
-                                     jtag_freq=int(self.jtag_freq_combo.currentData() or 1_000_000))
+                                     jtag_freq=int(self.jtag_freq_combo.currentData() or 1_000_000),
+                                     memory_map=self._memory_map,
+                                     break_baud=self._break_baud)
         self._worker.moveToThread(self._thread)
         self._wire_worker()
 
@@ -647,7 +706,7 @@ class GdbPanel(QMainWindow):
         # chatty label here widens the whole window for no benefit.
         port = self.rtt_edit.text().strip()
         self.rtt_hint_lbl.setText(
-            f"nc localhost {port}" if attached else "firmware printf, no halt")
+            f"nc {self._rtt_host} {port}" if attached else "firmware printf, no halt")
 
     def _wire_worker(self):
         """Connect the worker's signals to this panel.
@@ -662,6 +721,7 @@ class GdbPanel(QMainWindow):
         self._worker.log_line.connect(self._log)
         self._worker.trace_line.connect(self._trace_log)
         self._worker.stopped.connect(self._on_worker_stopped)
+        self._worker.rtt_detached.connect(self._on_rtt_detached)
         # The worker may auto-attach RTT (a port was set before Start), which
         # happens on its thread -- sync the button once it reports ready.
         self._worker.started.connect(self._on_worker_started)
@@ -674,8 +734,10 @@ class GdbPanel(QMainWindow):
         if self._worker is None:
             return
         if self._worker.rtt_attached:
-            self._worker.detach_rtt()
-            self._set_rtt_ui(False)
+            # Off the GUI thread (the stop can wait on the target lock); the
+            # button stays disabled until rtt_detached confirms.
+            self.rtt_btn.setEnabled(False)
+            self._worker.detach_rtt_async()
             return
         try:
             port = int(self.rtt_edit.text() or 0)
@@ -690,8 +752,15 @@ class GdbPanel(QMainWindow):
             # unless asked -- pressing Attach IS the ask.
             port = DEFAULT_RTT_PORT
             self.rtt_edit.setText(str(port))
-        if self._worker.attach_rtt(port, addr, self.rtt_poll_spin.value()):
+        if self._worker.attach_rtt(port, addr, self.rtt_poll_spin.value(),
+                                   host=self._rtt_host):
             self._set_rtt_ui(True)
+
+    @Slot()
+    def _on_rtt_detached(self):
+        """Runs on the GUI thread (queued from the worker's `rtt_detached`)."""
+        self._set_rtt_ui(False)
+        self.rtt_btn.setEnabled(self._worker is not None)
 
     def _on_stop(self):
         if self._worker is not None:
@@ -700,20 +769,32 @@ class GdbPanel(QMainWindow):
 
     @Slot()
     def _on_worker_stopped(self):
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait(2000)
+        # run() has returned (stopped is its last act), so the thread's loop
+        # exits at once on quit(). Still never let a running QThread be
+        # destroyed (Qt aborts the process): past the bound, keep it alive.
+        thread = self._thread
+        if thread is not None:
+            thread.quit()
+            if thread.wait(THREAD_STOP_MS):
+                thread.deleteLater()
+            else:
+                keep_until_finished(thread, self._worker)
         self._thread = None
         self._worker = None
         self._set_running(False)
 
     def closeEvent(self, event):
         self._save_settings()
-        if self._worker is not None:
-            self._worker.stop()
-            if self._thread is not None:
-                self._thread.quit()
-                self._thread.wait(2000)
+        worker, thread = self._worker, self._thread
+        if worker is not None:
+            worker.stop()                        # also ends an active GDB session
+        if thread is not None:
+            # run() blocks the thread's event loop, so quit() only lands once it
+            # returns -- after closing the link. Wait for that, bounded; past the
+            # bound keep the thread alive rather than destroy it while running.
+            thread.quit()
+            if not thread.wait(THREAD_STOP_MS):
+                keep_until_finished(thread, worker)
         super().closeEvent(event)
 
 

@@ -195,18 +195,13 @@ def test_hw_breakpoint_and_watchpoint_use_triggers():
     t.dm.write_csr(0x7A0, idx)
     assert t.dm.read_csr(0x7A1) == MCONTROL6_EXEC_BP     # trigger armed as execute bp
     assert stub.dispatch("Z2,80000034,4") == "OK"        # write watchpoint
-    assert 0x80000034 in stub._wp
+    assert ("w", 0x80000034, 4) in stub._wp           # keyed (access, addr, len)
     # a 3rd trigger request fails cleanly (only 2 triggers)
     assert stub.dispatch("Z1,20000020,4") == "E01"
     # removing frees the trigger
     assert stub.dispatch("z1,20000010,4") == "OK"
     assert 0x20000010 not in stub._hw_bp
     assert stub.dispatch("Z1,20000020,4") == "OK"        # now fits
-
-
-def test_sw_breakpoint_left_to_gdb():
-    _t, stub = _stub()
-    assert stub.dispatch("Z0,20000010,4") == ""          # empty -> GDB patches memory
 
 
 def test_x_binary_write_and_capability_probe():
@@ -240,12 +235,12 @@ def test_stop_reply_t05_hwbreak_and_watchpoints(monkeypatch):
     t.write_csr(REGNO_DCSR, 2 << 6)                        # cause=2 (trigger fired)
 
     stub.dispatch("Z2,80000044,4")                         # write watchpoint
-    wp = stub._wp[0x80000044]
+    wp = stub._wp[("w", 0x80000044, 4)]
     monkeypatch.setattr(t.dm, "check_and_clear_trigger_hit0", lambda i: i == wp)
     assert stub.dispatch("?") == "T05watch:80000044;"
 
     stub.dispatch("Z3,80000050,4")                         # read watchpoint
-    rw = stub._wp[0x80000050]
+    rw = stub._wp[("r", 0x80000050, 4)]
     monkeypatch.setattr(t.dm, "check_and_clear_trigger_hit0", lambda i: i == rw)
     assert stub.dispatch("?") == "T05rwatch:80000050;"
 
@@ -344,11 +339,23 @@ def test_default_port():
 
 
 def test_registers_g_and_G_on_rv32e():
+    # RV32E: target.xml lists x0..x15 (+pc at regnum 32), and GDB's g packet
+    # packs the described registers in regnum order -> x0..x15, pc (17 words).
     t = Target.open_mock(MockDm(misa=(1 << 30) | (1 << 4) | (1 << 2)))
     stub = GdbStub(t)
     t.write_reg(15, 0xCAFE000F)
+    t.write_csr(REGNO_DPC, 0x20000040)
     regs = stub.dispatch("g")
-    assert len(regs) == 33 * 8
+    assert len(regs) == 17 * 8
     assert regs[15 * 8:16 * 8] == _u32le_hex(0xCAFE000F)
-    assert regs[16 * 8:32 * 8] == "0" * 128        # absent x16..x31 read 0
-    assert stub.dispatch("G" + regs) == "OK"      # writing them back is harmless
+    assert regs[16 * 8:17 * 8] == _u32le_hex(0x20000040)     # pc right after x15
+    new = regs[:15 * 8] + _u32le_hex(0x1234) + _u32le_hex(0x20000080)
+    assert stub.dispatch("G" + new) == "OK"
+    assert t.read_reg(15) == 0x1234 and t.pc() == 0x20000080
+    # absent registers are rejected, not silently dropped
+    assert stub.dispatch(f"P10={_u32le_hex(1)}") == "E01"     # x16
+    assert stub.dispatch("p1f") == "E01"                       # x31
+    assert stub.dispatch("p20") == _u32le_hex(0x20000080)      # pc still regnum 32
+    xml = stub.dispatch("qXfer:features:read:target.xml:0,4000")
+    assert 'name="a5"' in xml and 'name="a6"' not in xml       # x15 yes, x16 no
+    assert 'name="pc" bitsize="32" type="code_ptr" regnum="32"' in xml

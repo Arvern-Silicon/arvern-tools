@@ -33,6 +33,8 @@ import sys
 import time
 
 from . import __version__
+from .argtypes import i2c_addr as _i2c_addr_type, positive_int
+from .dm import REGNO_DPC
 from .errors import ArvernDebugError
 from .ports import resolve_link
 from .progress import ProgressReporter
@@ -69,11 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--port", default=None,
                    help="serial device (e.g. /dev/cu.usbserial-XX, COM4); "
                         "omit or pass 'auto' to auto-detect the sole USB serial port")
-    p.add_argument("-b", "--baud", type=int, default=115200, help="host baud (default 115200)")
+    p.add_argument("-b", "--baud", type=positive_int, default=115200, help="host baud (default 115200)")
     p.add_argument("-t", "--timeout", type=float, default=1.0, help="per-op timeout in seconds")
-    p.add_argument("--break-baud", type=int, default=300, dest="break_baud",
+    p.add_argument("--break-baud", type=positive_int, default=300, dest="break_baud",
                    help="baud for the auto-baud break re-arm frame (default 300)")
-    p.add_argument("--i2c-addr", type=lambda s: int(s, 0), default=0x30, dest="i2c_addr",
+    p.add_argument("--i2c-addr", type=_i2c_addr_type, default=0x30, dest="i2c_addr",
                    metavar="ADDR", help="I2C target address for --transport i2c "
                                         "(7-bit, default 0x30)")
     p.add_argument("--i2c-speed", default="400k", dest="i2c_speed",
@@ -136,7 +138,23 @@ def _load(t: Target, args) -> int:
         print("load OK" + ("" if not verify else " (verified)"))
         print(f"load time: {_fmt_duration(elapsed)}")
 
-    if args.no_run:
+    entry = image.entry if data[:4] == b"\x7fELF" else None
+    if entry is not None:
+        # Start at the ELF entry point, not wherever the hardware reset vector
+        # happens to be (they differ for e.g. a RAM-linked image): reset-halt so
+        # peripherals still come up clean, point dpc at e_entry, then run.
+        if args.no_run:
+            t.write_csr(REGNO_DPC, entry)
+            print(f"hart left halted at entry 0x{entry:08x} (--no-run)")
+        else:
+            t.reset_halt()
+            # resethaltreq persists across the reset it acted on: clear it, or
+            # every later board reset would leave the core halted.
+            t.dm.clr_resethaltreq()
+            t.write_csr(REGNO_DPC, entry)
+            t.resume()
+            print(f"reset; running from entry 0x{entry:08x}")
+    elif args.no_run:
         print("hart left halted (--no-run)")
     else:
         t.reset()
@@ -154,6 +172,14 @@ def main(argv=None) -> int:
         level = logging.DEBUG
     logging.basicConfig(level=level, format="%(name)s: %(message)s")
     print(f"arvern-loader {__version__}", file=sys.stderr)   # startup banner
+
+    # Fail on a missing/unreadable image BEFORE touching the link.
+    try:
+        with open(args.file, "rb"):
+            pass
+    except OSError as exc:
+        print(f"error: cannot read {args.file}: {exc.strerror or exc}", file=sys.stderr)
+        return 2
 
     try:
         port, adapter, detected = resolve_link(args.transport, args.port, args.adapter)
@@ -176,18 +202,15 @@ def main(argv=None) -> int:
             i2c_speed=args.i2c_speed, jtag_freq=args.jtag_freq, adapter=adapter,
             log=lambda m: print(m, file=sys.stderr),
         )
-    except ArvernDebugError as exc:
+    except (ArvernDebugError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     try:
         return _load(target, args)
-    except ArvernDebugError as exc:
+    except (ArvernDebugError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    except FileNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
     finally:
         target.close()
 

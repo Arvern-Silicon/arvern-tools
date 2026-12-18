@@ -4,14 +4,13 @@
 
 # `arvern_debug` — the Python library
 
-Every tool is a thin front-end over `arvern_debug`. Use it directly when you want
-to script the core, run automated tests, or build your own front-end. It keeps the
-link open across calls, so it's far faster than shelling out to `arvern-cli` in a
-loop.
+Every tool is a front end of `arvern_debug`. Use the library directly to script the
+core, run automated tests or build another front end. It keeps the link open between
+calls, which is much faster than calling `arvern-cli` in a loop.
 
 ## Opening a link
 
-`Target` is the top-level handle. Open it for your transport:
+`Target` is the top-level object. Open one for the transport in use:
 
 ```python
 from arvern_debug import Target
@@ -33,10 +32,10 @@ t = Target.open_jtag("ftdi://ftdi:232h/1", frequency=1_000_000)
 t = Target.open_mock()
 ```
 
-Or dispatch generically (what the tools do):
+Or name the transport in an argument, as the tools do:
 
 ```python
-t = Target.open_link("i2c", port="/dev/cu.usbmodemXXXX", i2c_speed="1000k")
+t = Target.open_link("i2c", port="/dev/cu.usbmodemXXXX", i2c_speed="400k")
 ```
 
 ## Run control, registers, memory
@@ -51,8 +50,8 @@ hex(t.read_word(0x20000000))  # one word via SBA
 t.read_mem(0x20000000, 64)    # bytes
 t.reset_halt()                # ndmreset, halted at the reset vector
 t.step()                      # needs a halted hart
-t.resume()
-t.reset()                     # ndmreset, then run
+t.resume()                    # no-op if the hart is already running
+t.reset()                     # ndmreset, then run (never halts, even after reset_halt)
 t.info()                      # {'dm_version', 'dmstatus', 'halted', ...}
 t.close()
 ```
@@ -64,10 +63,10 @@ t.load_elf("fw.elf", verify=True)     # segments at their load addresses
 t.reset()                             # run it
 ```
 
-## Dropping to the Debug Module
+## Debug Module access
 
-`t.dm` is the `DebugModule` — the layer below `Target`, for lower-level work
-(abstract commands, SBA, triggers, `dtmcs`/`dmstatus`, single-step primitives):
+`t.dm` is the `DebugModule`, the layer below `Target`: abstract commands, SBA,
+triggers, `dtmcs`/`dmstatus`, single-step primitives.
 
 ```python
 t.dm.dmstatus()
@@ -77,11 +76,10 @@ t.dm.sba_read32(0x80000000)
 
 ## Testing without hardware
 
-`arvern_debug.mock` is a pure-Python DTM that answers the exact wire protocol.
-`Target.open_mock()` gives you the whole stack in-process — the same object your
-tools use, with no serial port. The test suite also drives the *real*
-`UartTransport` over a PTY against this mock, so the byte-level framing is
-exercised too.
+`arvern_debug.mock` is a pure-Python model of the DTM that answers the wire
+protocol. `Target.open_mock()` returns the whole stack in-process: the same `Target`
+object, with no serial port. The test suite also runs the real `UartTransport` over
+a PTY against this mock, which covers the byte framing.
 
 ```python
 t = Target.open_mock()
@@ -89,33 +87,47 @@ t.halt()
 assert t.is_halted()
 ```
 
+The mock answers at once by default. To model a slower target, create the
+`MockDm` and pass it: `resume_latency=N` delays a resume (and a
+single-step) by N `dmstatus` reads, `sb_busy_ops=N` keeps each bus access busy
+for N link transactions (an access issued meanwhile is dropped and flagged, as
+on the real Debug Module), and `sb_error_addrs={...}` makes chosen addresses
+fail with a bus error. `misa=None`, `rv32e=True` and `tinfo=False` model,
+respectively, a core without a readable `misa`, with an RV32E register file, and
+without a `tinfo` CSR.
+
+```python
+from arvern_debug.mock import MockDm
+t = Target.open_mock(MockDm(sb_busy_ops=3, resume_latency=2))
+```
+
 ## SEGGER RTT
 
-`arvern_debug.rtt` is the host half of the RTT protocol, Qt-free and usable
-against any object exposing `read_word`/`write_word`/`read_mem`/`write_mem` --
-a real `Target`, or a stub in tests:
+`arvern_debug.rtt` is the host side of the RTT protocol. It does not depend on Qt
+and works with any object that has `read_word`, `write_word`, `read_mem` and
+`write_mem`, such as a `Target` or a test stub:
 
 ```python
 from arvern_debug.rtt import RttSession
 
 rtt = RttSession.attach(target)          # scans SRAM for the "SEGGER RTT" block
 print(rtt.summary())                     # geometry: buffers, sizes, mode
+rtt.write(b"3\n")                        # host -> target, down-channel 0
 while True:
     data = rtt.read()                    # drain up-channel 0 (advances RdOff)
     if data:
         print(data.decode("utf-8", "replace"), end="")
-    rtt.write(b"3\n")                    # host -> target, down-channel 0
 ```
 
-`attach()` takes `addr=` to skip the scan, or `variables=` (a
+`attach()` takes `addr=` to skip the scan, or `variables=` (an
 `arvern_debug.symbols.VariableTable`) to resolve `_SEGGER_RTT` from an
-ELF instead. Reads go over SBA, so they work on a running hart. Note `read()` is
-**destructive** -- it advances the target's read pointer -- so only one consumer
-per target.
+ELF instead. Reads use SBA, so they work on a running hart. `read()`
+**removes the data it returns** (it advances the target's read pointer), so use one
+reader per target.
 
-## Layout
+## Package layout
 
-See [../concepts.md](../concepts.md#the-software-layers-for-the-curious)
-for the layer table. Adding a new transport is one new `Transport` subclass in
-`arvern_debug.transport`; nothing above it changes. Docstrings on each module and
-public method are the authoritative API reference.
+See [../concepts.md](../concepts.md#software-layers)
+for the layer table. A new transport is one `Transport` subclass in
+`arvern_debug.transport`; nothing above it changes. The docstrings of the modules and
+public methods are the API reference.

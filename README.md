@@ -9,15 +9,15 @@
 # arvern-tools
 
 Host-side tools for the [aRVern](https://github.com/Arvern-Silicon) RISC-V core's
-**external debug interface** — a portable (Windows / Linux / macOS) Python stack
+**external debug interface**: a Python stack for Windows, Linux and macOS
 for loading firmware and debugging the core from a PC.
 
-aRVern implements the ratified **RISC-V Debug Specification 1.0** (frozen-hart: no
-program buffer; GPRs/CSRs via abstract access, memory via System Bus Access). Its
-Debug Transport Module (`arv_dtm`) speaks the *same* DMI transaction over four
-different physical links — **JTAG, cJTAG, UART and I2C**. These tools drive the
-JTAG, UART and I2C links from a laptop over an ordinary USB adapter; a cJTAG target
-is debugged with an external probe that supports IEEE 1149.7 (for example a J-Link).
+aRVern implements the ratified **RISC-V Debug Specification 1.0** without a program
+buffer: registers are accessed with abstract commands, memory through System Bus
+Access. Its Debug Transport Module (`arv_dtm`) carries the same DMI transaction over
+four physical links: **JTAG, cJTAG, UART and I2C**. These tools drive the JTAG, UART
+and I2C links from a PC through a USB adapter; a cJTAG target is debugged with a
+third-party probe that supports IEEE 1149.7 (for example a J-Link).
 
 <p align="center">
   <img src="doc/images/debug-link-model.png"
@@ -25,25 +25,23 @@ is debugged with an external probe that supports IEEE 1149.7 (for example a J-Li
        width="720">
 </p>
 
-New here? Read **[doc/concepts.md](doc/concepts.md)** first (the mental model),
-then pick your adapter in **[doc/adapters.md](doc/adapters.md)**.
+Start with **[doc/concepts.md](https://arvern-silicon.com/docs/tools/concepts/)** (how the link works),
+then choose an adapter in **[doc/adapters.md](https://arvern-silicon.com/docs/tools/adapters/)**.
 
 ## The tools
 
 | Tool | What it does |
 |------|--------------|
-| **[`arvern-loader`](doc/tools/loader.md)** | flash-and-go: write an ELF/binary, verify, reset the hart into it — one command |
-| **[`arvern-cli`](doc/tools/cli.md)** | scriptable run control (halt/resume/step/reset), register/CSR/memory access |
-| **[`arvern-gdbserver`](doc/tools/gdbserver.md)** | a GDB Remote Serial Protocol gateway — debug from GDB, CLion, or VS Code |
-| **[`arvern-minidebug`](doc/tools/minidebug.md)** | a PySide6 GUI: run control, register/memory/disassembly views, firmware loading |
-| **[`arvern_debug`](doc/tools/library.md)** (library) | the layered Python API the tools are built on — usable from your own scripts |
-
-Each tool name links to its detailed reference.
+| **[`arvern-loader`](https://arvern-silicon.com/docs/tools/loader/)** | writes an ELF or binary image, verifies it and resets the hart into it, in one command |
+| **[`arvern-cli`](https://arvern-silicon.com/docs/tools/cli/)** | scriptable run control (halt/resume/step/reset), register/CSR/memory access |
+| **[`arvern-gdbserver`](https://arvern-silicon.com/docs/tools/gdbserver/)** | a GDB Remote Serial Protocol server: debug from GDB, CLion or VS Code |
+| **[`arvern-minidebug`](https://arvern-silicon.com/docs/tools/minidebug/)** | a PySide6 GUI: run control, register/memory/disassembly views, firmware loading |
+| **[`arvern_debug`](https://arvern-silicon.com/docs/tools/library/)** (library) | the layered Python API the tools are built on — usable from your own scripts |
 
 ## Transports & adapters at a glance
 
 A chip or FPGA build contains **one** transport (`DTM_TYPE`), and the host adapter
-must match it. Any of these USB adapters works:
+must match it. The supported adapters:
 
 | Adapter | Transport | Command-line flags |
 |---------|-----------|--------------------|
@@ -53,32 +51,22 @@ must match it. Any of these USB adapters works:
 | **FT232H** (e.g. Adafruit) | UART | `--transport uart` |
 | **FT232H** (e.g. Adafruit) | I2C  | `--transport i2c --adapter ft232h` |
 | **FT232H** (e.g. Adafruit) | JTAG | `--transport jtag` |
-| **J-Link**, or any probe **OpenOCD** supports | JTAG | external — stock RISC-V JTAG DTM, no custom host code |
-| **J-Link** | cJTAG (IEEE 1149.7 OScan1) | external — the J-Link in its cJTAG mode: SEGGER Ozone (select cJTAG as the target interface when connecting) or J-Link GDB Server |
+| **J-Link**, or any probe **OpenOCD** supports | JTAG | not `arvern-tools`: OpenOCD or the SEGGER tools (the JTAG DTM is the standard RISC-V one) |
+| **J-Link** | cJTAG (IEEE 1149.7 OScan1) | not `arvern-tools`: SEGGER Ozone or the J-Link GDB Server, with cJTAG selected as the target interface |
 
-Which host software drives each transport:
+The command-line tools (`arvern-loader`, `arvern-cli`, `arvern-gdbserver`) select the
+link with these flags. The GUIs (`arvern-minidebug` and the `arvern-gdbserver` panel)
+select it from a drop-down list with one entry per transport/adapter pair; there, the
+flags only pre-select the entry.
 
-| Transport (`DTM_TYPE`) | Host tools |
-|---|---|
-| JTAG (`0`) | OpenOCD (any adapter), J-Link, or arvern-tools (FT232H) |
-| UART (`1`) | arvern-tools |
-| I2C (`2`) | arvern-tools |
-| cJTAG (`3`) | a J-Link in its cJTAG mode (SEGGER Ozone: select cJTAG as the target interface when connecting; or J-Link GDB Server). OpenOCD over cJTAG is not validated; cJTAG support in arvern-tools is planned |
-
-The flags are how the command-line tools (`arvern-loader` / `-cli` / `-gdbserver`)
-select the link. The GUIs (`arvern-minidebug` and the `arvern-gdbserver` panel) pick
-it from a link dropdown with one entry per transport/adapter pair, the FT232H I2C
-link included; the same flags there only *pre-select* it.
-
-`--adapter` defaults to **`auto`**, which *detects* the connected adapter by its
-USB id and picks the matching bridge — so usually you only name the `--transport`.
-The explicit `--adapter …` above is shown for clarity, and is what you'd pass to
-force a choice or disambiguate when several adapters are plugged in. Full wiring,
-driver setup, and trade-offs: **[doc/adapters.md](doc/adapters.md)**.
+`--adapter` defaults to **`auto`**, which detects the connected adapter by its USB
+ID, so `--transport` is usually enough. Pass `--adapter` explicitly, as in the table,
+to force a choice when several adapters are plugged in. Wiring, driver set-up and
+trade-offs: **[doc/adapters.md](https://arvern-silicon.com/docs/tools/adapters/)**.
 
 ## Release notes
 
-Latest release: **1.0.0**. What changed in each release: [`CHANGELOG.md`](CHANGELOG.md).
+Latest release: **1.1.0**. What changed in each release: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Install
 
@@ -98,11 +86,11 @@ you want in one command. Requires **Python ≥ 3.10** and `pyserial`. Optional e
 `elf` (ELF loading), `gui` (includes `elf` and `disasm`), `ftdi` (pyftdi/libusb for
 FT232H + FTDI fast mode), `disasm`, `dev`.
 
-## 60-second quickstart (UART, the simplest link)
+## Quickstart (UART)
 
-Wire **host TX → DTM RX**, **host RX ← DTM TX**, common **GND** (check first that
-the adapter's I/O voltage matches the target's, typically 3.3 V), build the core with
-its debug interface enabled and `DTM_TYPE=1`, then:
+Build the core with its debug interface enabled and `DTM_TYPE=1`. Check that the
+adapter's I/O voltage matches the target's (typically 3.3 V), then wire
+**host TX → DTM RX**, **host RX ← DTM TX** and **GND**:
 
 ```bash
 arvern-cli info                          # is the link up? what's the hart doing?
@@ -113,28 +101,25 @@ arvern-gdbserver --cli                   # GDB server on localhost:3333
 `arvern-gdbserver` with no arguments opens its control GUI when the `[gui]` extra is
 installed, and otherwise starts the headless server.
 
-The port auto-detects in every tool (omit `-p`, or pass `-p auto`): the sole USB
-serial device is used, or the candidates are listed if there's more than one. (JTAG
-and I2C over an FT232H use no serial port: the first FT232H is opened, and
-`-p ftdi://…` picks another.) The UART DTM measures the host baud from a single
-`0x80` sync char, so the host chooses the rate, within the range the DTM's clock
-allows (see [doc/concepts.md](doc/concepts.md#auto-baud-uart-and-clock-stretch-i2c)).
+Every tool detects the serial port when `-p` is omitted: it uses the only USB serial
+device, or lists the candidates when there are several. The host chooses the baud
+rate, which the UART DTM measures (range and details in [doc/concepts.md](https://arvern-silicon.com/docs/tools/concepts/#auto-baud-uart-and-clock-stretch-i2c)).
 
 ## Documentation
 
-Read these two first, in order — they're the essentials:
+Start with these two, in order:
 
-1. **[doc/concepts.md](doc/concepts.md)** — the mental model: DMI over JTAG, cJTAG, UART and I2C,
-   the `DTM_TYPE` matching rule, frozen-hart / SBA, why debug is latency-bound.
-2. **[doc/adapters.md](doc/adapters.md)** — every supported USB adapter: wiring,
+1. **[doc/concepts.md](https://arvern-silicon.com/docs/tools/concepts/)** — how the link works: DMI over JTAG, cJTAG, UART and I2C,
+   the `DTM_TYPE` matching rule, debugging without a program buffer, why interactive
+   debug depends on latency.
+2. **[doc/adapters.md](https://arvern-silicon.com/docs/tools/adapters/)** — every supported USB adapter: wiring,
    drivers, how to select it, and bring-up.
 
-Everything else is reference — reach for it when you need it (and the per-tool docs
-are linked from the [tools table](#the-tools) above):
+Reference (the per-tool pages are linked from the [tools table](#the-tools)):
 
 | Reference | For |
 |-----------|-----|
-| **[doc/troubleshooting.md](doc/troubleshooting.md)** | symptom → cause → fix when a link won't come up |
+| **[doc/troubleshooting.md](https://arvern-silicon.com/docs/tools/troubleshooting/)** | symptom → cause → fix when a link does not come up |
 | `diagnostics/{uart,i2c,jtag}_diag.py` | per-interface link diagnostics (bring-up / fault isolation) |
 | `diagnostics/rsp_diag.py` | GDB/IDE session diagnostics — replays a handshake against a running `arvern-gdbserver` |
 
@@ -153,16 +138,14 @@ t.reset()          # run the new image from the reset vector
 
 ## Testing (no hardware)
 
-`arvern_debug.mock` is a pure-Python DTM that answers the exact wire protocol — the
-software analog of the DMI target model in the
-[`arv_dtm`](https://github.com/Arvern-Silicon/arvern-ips/tree/main/arv_dtm) block-level
-bench (`dmi_slave_model.v`). The suite runs
-it in-process and over a real PTY (driving the actual `UartTransport` + pyserial):
+`arvern_debug.mock` is a pure-Python model of the DTM that answers the wire protocol.
+The test suite runs it in-process and over a PTY, through the real `UartTransport` and
+pyserial. It needs the `dev` extra (`pip install -e '.[dev]'`):
 
 ```bash
 pytest
 ```
 
-## License
+## Licence
 
 BSD-3-Clause. See [LICENSE](LICENSE).

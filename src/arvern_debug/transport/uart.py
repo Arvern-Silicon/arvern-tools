@@ -71,6 +71,8 @@ class UartTransport(Transport):
                  break_baud=300, sweep_attempts=2, baud_sweep=BAUD_SWEEP):
         self.port = port
         self.baud = int(baud)
+        if self.baud <= 0:
+            raise ValueError(f"baud must be a positive integer, got {baud!r}")
         self.read_timeout = float(read_timeout)
         self.sync_attempts = int(sync_attempts)
         # Fallback baud sweep: attempts per candidate + the candidate list. Set
@@ -84,6 +86,11 @@ class UartTransport(Transport):
         # AB_BREAK_CLKS; raise it for a small AB_BREAK_CLKS to reconnect faster.
         self.break_baud = int(break_baud)
         self._ser = None
+        # Set while an exchange is in progress and left set if it fails (short
+        # read, I/O error): late response bytes may still arrive, and the DTM's
+        # command interpreter may be mid-frame. The next exchange then re-arms
+        # (break) and re-syncs (0x80) before sending anything. Off the hot path.
+        self._dirty = False
         # Nominal bit time; used only to pace the blind resync pulses.
         self._bit_time = 10.0 / self.baud
 
@@ -150,6 +157,7 @@ class UartTransport(Transport):
             # (a valid echo returns within milliseconds regardless of baud).
             probe_timeout = self.read_timeout if primary else min(self.read_timeout, 0.4)
             if self._sync_at_baud(baud, attempts, probe_timeout):
+                self._dirty = False
                 if not primary:
                     _log.info("auto-baud: %d baud did not echo; locked at %d instead",
                               original, baud)
@@ -211,10 +219,29 @@ class UartTransport(Transport):
         time.sleep(4 * self._bit_time)
         self._ser.reset_input_buffer()  # drop the re-lock echo / framing junk
 
+    def _resync_if_dirty(self) -> None:
+        """After a failed exchange: break (flushes the DTM interpreter and our
+        input, dropping any late response bytes) and redo the ``0x80`` handshake
+        at the locked baud, so a late reply can never be read as the next one."""
+        if not self._dirty:
+            return
+        _log.debug("previous exchange failed -> break + re-sync before next op")
+        try:
+            ok = self._sync_at_baud(self.baud, self.sync_attempts, self.read_timeout)
+        except OSError as exc:              # baudrate switch / flush on a dead port
+            raise TransportError(f"serial re-sync on {self.port} failed: {exc}") from exc
+        if not ok:
+            raise SyncError(
+                f"link on {self.port} lost sync after a failed exchange and the "
+                f"0x80 re-sync at {self.baud} baud did not echo -- reconnect")
+        self._dirty = False
+
     # -- transaction -----------------------------------------------------------
     def transact(self, request: bytes, response_len: int) -> bytes:
         if self._ser is None:
             raise TransportError("transact() before connect()/open()")
+        self._resync_if_dirty()
+        self._dirty = True                  # cleared only on a complete exchange
         _log.debug("TX %s", request.hex())
         self._write(request)
         resp = self._read(response_len)
@@ -225,6 +252,7 @@ class UartTransport(Transport):
                 f"({resp.hex() or '<none>'}) within {self.read_timeout}s -- "
                 f"link may have lost sync (retry connect())"
             )
+        self._dirty = False
         return resp
 
     def transact_many(self, requests, response_len: int):
@@ -245,6 +273,8 @@ class UartTransport(Transport):
             raise TransportError("transact_many() before connect()/open()")
         if not requests:
             return []
+        self._resync_if_dirty()
+        self._dirty = True                  # cleared only on a complete exchange
         want = response_len * len(requests)
         blob = b"".join(requests)
         _log.debug("TX*%d %s", len(requests), blob.hex())
@@ -260,20 +290,29 @@ class UartTransport(Transport):
                 f"({resp.hex() or '<none>'}) for {len(requests)} requests within "
                 f"{timeout:.3f}s -- link may have lost sync (retry connect())"
             )
+        self._dirty = False
         return [resp[i * response_len:(i + 1) * response_len]
                 for i in range(len(requests))]
 
     # -- raw byte helpers ------------------------------------------------------
     def _write(self, data: bytes) -> None:
-        self._ser.write(data)
-        self._ser.flush()
+        try:
+            self._ser.write(data)
+            self._ser.flush()
+        except OSError as exc:              # serial.SerialException (unplug, ...)
+            self._dirty = True
+            raise TransportError(f"serial write on {self.port} failed: {exc}") from exc
 
     def _read(self, n: int, timeout: float | None = None) -> bytes:
         """Read exactly ``n`` bytes or return fewer on wall-clock timeout."""
         deadline = time.monotonic() + (self.read_timeout if timeout is None else timeout)
         buf = bytearray()
         while len(buf) < n:
-            chunk = self._ser.read(n - len(buf))
+            try:
+                chunk = self._ser.read(n - len(buf))
+            except OSError as exc:          # serial.SerialException (unplug, ...)
+                self._dirty = True
+                raise TransportError(f"serial read on {self.port} failed: {exc}") from exc
             if chunk:
                 buf.extend(chunk)
             elif time.monotonic() >= deadline:

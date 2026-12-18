@@ -297,6 +297,7 @@ def test_rtt_attach_reports_geometry_and_drains_the_up_buffer(qapp):
     c.do_connect("mock", 0)
     c.do_halt()
     _lay_rtt_block(c._target)
+    c.do_resume()                    # RTT's whole point: SBA on a RUNNING hart
 
     c.do_rtt_attach(0x80000000)
     assert status[-1]["cb"] == 0x80000000
@@ -307,31 +308,6 @@ def test_rtt_attach_reports_geometry_and_drains_the_up_buffer(qapp):
     c._target.write_word(0x80000000 + 0x18 + 12, 3)
     c.do_rtt_poll()
     assert text[-1] == "hi\n"
-
-
-def test_rtt_on_a_running_hart_is_not_covered_by_the_mock(qapp):
-    """Documents a gap, deliberately.
-
-    RTT's entire value is reading a RUNNING hart, and the aRVern RTL does that:
-    its SBA arbitrates for the data AHB port (verified on FPGA). The mock DTM
-    still models the older halted-only rule and answers ``sberror=7`` -- see
-    ``mock/dm_model.py`` ("SBA only serviced while halted") and the test in
-    ``test_dm_ops.py`` that pins it.
-
-    So the running-hart path can only be proven on hardware. If the mock is ever
-    updated to arbitrate, delete this test and drop the ``do_resume()`` back into
-    the attach test above, which is where the coverage belongs.
-    """
-    from arvern_debug.errors import SbaError
-
-    c = DebugController()
-    c.do_connect("mock", 0)
-    c.do_halt()
-    _lay_rtt_block(c._target)
-    c.do_resume()
-    with pytest.raises(SbaError) as ei:
-        c._target.read_mem(0x80000000, 16)
-    assert ei.value.sberror == 7
 
 
 def test_rtt_poll_always_acks_even_when_idle(qapp):
@@ -813,19 +789,19 @@ def test_disable_and_reenable_watchpoint(qapp):
     armed_t1 = t.dm.read_trigger_tdata1(idx)
     armed_t2 = t.dm.read_trigger_tdata2(idx)
 
-    # disable: entry kept but marked disabled, and the trigger is freed (tdata1=0)
-    c.do_toggle_watchpoint_enabled(0x20000040)
+    # break off: entry kept but marked disabled, and the trigger is freed (tdata1=0)
+    c.do_set_watchpoint_mode(0x20000040, "off")
     assert 0x20000040 not in c._watchpoints                 # no trigger held
     assert 0x20000040 in c._disabled_watchpoints
     wp = seen[-1][0x20000040]
     assert (wp["access"], wp["enabled"]) == ("w", False)
     t.dm.write_csr(0x7A0, idx)
-    assert t.dm.read_csr(0x7A1) == 0                         # trigger disarmed
+    assert t.dm.read_csr(0x7A1) & 0x0FFFFFFF == 0            # disarmed (type WARL)
     # the freed trigger is now allocatable
     assert c._free_trigger() == idx
 
-    # re-enable: restored to the same match config (tdata1/tdata2)
-    c.do_toggle_watchpoint_enabled(0x20000040)
+    # re-arm: restored to the same match config (tdata1/tdata2)
+    c.do_set_watchpoint_mode(0x20000040, "w")
     assert 0x20000040 in c._watchpoints
     ridx = c._watchpoints[0x20000040][0]
     assert t.dm.read_trigger_tdata1(ridx) == armed_t1
@@ -852,7 +828,7 @@ def test_change_existing_watchpoint_access(qapp):
     assert (wp["access"], wp["enabled"]) == ("rw", True)
 
     # change it to write-only in place -> trigger reprogrammed, tdata2 preserved
-    c.do_set_watchpoint_access(0x20000040, "w")
+    c.do_set_watchpoint_mode(0x20000040, "w")
     wp = seen[-1][0x20000040]
     assert (wp["access"], wp["enabled"]) == ("w", True)
     idx = c._watchpoints[0x20000040][0]
@@ -887,6 +863,35 @@ def test_watch_table_columns_show_mode_and_live(qapp):
         assert win.wp_table.cellWidget(off, WP_BREAK).currentData() == "off"
         assert win.wp_table.item(off, WP_LIVE).checkState() == Qt.Unchecked
         assert win.wp_table.item(off, WP_SIZE).text() == "1"   # size drives value width
+    finally:
+        win.close()
+
+
+def test_watch_value_column_fits_wide_variable(qapp):
+    from arvern_debug.gui.mainwindow import MainWindow, WP_VALUE
+
+    win = MainWindow()
+    try:
+        def row(size):
+            return {"access": "rw", "enabled": False, "size": size, "live": True}
+
+        t = win.wp_table
+        before = t.columnWidth(WP_VALUE)
+        win._on_watchpoints({0x20000040: row(4)})
+        assert t.columnWidth(WP_VALUE) == before       # a word fits already
+        win._on_watchpoints({0x20000040: row(4), 0x20000080: row(12)})
+        need = t.fontMetrics().horizontalAdvance("0x" + "0" * 16)
+        assert t.columnWidth(WP_VALUE) > need
+        # a poll reads 8 bytes at most: no zeros for the 4 that were not read
+        win._on_wp_values({0x20000080: 0x1122})
+        assert t.item(1, WP_VALUE).text() == "0x0000000000001122"
+
+        t.setColumnWidth(WP_VALUE, 100)                # the user's own width is kept
+        win._on_watchpoints({0x20000080: row(12)})
+        assert t.columnWidth(WP_VALUE) == 100
+
+        win._on_watchpoints({0x20000100: row(16384)})  # a big array is capped
+        assert t.columnWidth(WP_VALUE) < 2 * need
     finally:
         win.close()
 
@@ -1155,6 +1160,28 @@ def test_load_elf_places_segment(qapp, tmp_path):
     assert not any(k == "error" for k, v in ev)
     c.do_read_mem(0x20000000, 64)
     assert [v for k, v in ev if k == "memory"][-1][1] == seg
+
+
+@pytest.mark.parametrize("run_after", [False, True])
+def test_load_elf_starts_at_entry_point(qapp, tmp_path, run_after):
+    # A RAM-linked ELF on a board that resets into a boot ROM: the hart must be
+    # left at e_entry, not at the reset vector.
+    from tests.test_elf import build_elf32
+
+    c = DebugController()
+    ev = _record(c)
+    c.do_connect("mock", 0)
+    seg = bytes(range(64))
+    fw = tmp_path / "fw.elf"
+    fw.write_bytes(build_elf32([(0x40000000, seg, len(seg))], entry=0x40000000))
+
+    c.do_load(str(fw), 0, True, run_after)
+
+    assert not any(k == "error" for k, v in ev)
+    assert c._target.is_halted() is not run_after
+    if run_after:
+        c.do_halt()
+    assert c._target.pc() == 0x40000000
 
 
 def test_resume_does_not_rewrite_watched_values(qapp):

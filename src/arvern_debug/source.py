@@ -36,16 +36,20 @@ class SourceMap:
     """Sorted address -> (file, line) index over a DWARF line program."""
 
     def __init__(self, rows):
-        # rows: list of (addr, filepath, line), sorted by addr ascending.
+        # rows: list of (addr, filepath, line), sorted by addr ascending. A row
+        # with filepath None is an end-of-sequence sentinel: addresses from it
+        # up to the next real row belong to no source line (gaps between
+        # functions/CUs, padding, data) and must not inherit the previous line.
         self._rows = rows
         self._addrs = [r[0] for r in rows]
         self._src_cache: dict = {}
+        self._n = sum(1 for r in rows if r[1] is not None)
 
     def __bool__(self) -> bool:
-        return bool(self._rows)
+        return self._n > 0
 
     def __len__(self) -> int:
-        return len(self._rows)
+        return self._n
 
     @classmethod
     def from_elf(cls, path: str) -> "SourceMap":
@@ -75,10 +79,17 @@ class SourceMap:
                 files = _file_table(lp, comp_dir)
                 for entry in lp.get_entries():
                     st = entry.state
-                    if st is None or st.end_sequence:
+                    if st is None:
+                        continue
+                    if st.end_sequence:
+                        # The end_sequence address is one past the sequence's
+                        # last instruction: mark it so loc() stops there.
+                        rows.append((st.address, None, 0))
                         continue
                     rows.append((st.address, files.get(st.file, f"<file {st.file}>"), st.line))
-        rows.sort(key=lambda r: r[0])
+        # A new sequence often starts exactly where the previous one ended: sort
+        # the sentinel first so bisect_right lands on the real row.
+        rows.sort(key=lambda r: (r[0], r[1] is not None))
         return cls(rows)
 
     def loc(self, addr: int):
@@ -89,6 +100,8 @@ class SourceMap:
         if i < 0:
             return None
         _, fname, line = self._rows[i]
+        if fname is None:
+            return None                       # past the end of a line sequence
         return (fname, line)
 
     def source_line(self, filepath: str, lineno: int):

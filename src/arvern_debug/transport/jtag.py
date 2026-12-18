@@ -46,14 +46,10 @@ from __future__ import annotations
 import logging
 import os
 
-from ..errors import SyncError, TransportError
+from ..errors import ArvernDebugError, DmiError, SyncError, TransportError
 from .base import Transport
 
 _log = logging.getLogger("arvern_debug.jtag")
-
-
-class _BurstBusy(Exception):
-    """A pipelined DMI scan captured a busy status -- caller falls back."""
 
 
 # Number of DMI ops to pipeline per USB round-trip when batching is enabled.
@@ -236,24 +232,65 @@ class JtagTransport(Transport):
         self._dmi_scan(addr, op, data)              # launch (captured prev discarded)
         self._idle(self.idle_cycles)
         status, rdata = self._dmi_collect()
+        if status == RESP_BUSY:
+            return self._recover_busy(addr, op)
+        if status == RESP_FAILED:
+            # A failed op is as sticky as busy: every later op would be dropped
+            # (and report failed) until a dmireset. Clear it here so one DM-level
+            # error doesn't wedge the session; the status still goes up.
+            self._dtmcs_strobe(DTMCS_DMIRESET)
+        return status, rdata
+
+    def _recover_busy(self, addr: int, op: int):
+        """Collect the outstanding op's result after a busy capture.
+
+        Sticky busy is latched and the op that was in flight is still running.
+        Clear sticky WITHOUT disturbing it (dmireset) and RE-COLLECT with a NOP --
+        re-launching here would latch secondary-busy and livelock. Bounded: on
+        exhaustion the DTM is hard-reset (forgets the outstanding txn and the
+        sticky error) before raising, so the NEXT op can't collect this op's
+        stale result as its own. A "failed behind busy" result is cleared with a
+        second dmireset and returned as status 2.
+        """
         tries = 0
-        while status == RESP_BUSY:
+        while True:
             tries += 1
             if tries > self.busy_retries:
+                self._hard_reset_quiet()
                 raise TransportError(
                     f"DMI op={op} @ 0x{addr:02x} stuck busy after {tries - 1} "
                     f"dmiresets (idle={self.idle_cycles}) -- CDC not settling / "
                     "TCK too fast?")
-            # Clear sticky WITHOUT disturbing the outstanding txn, then RE-COLLECT
-            # (a NOP) -- re-launching here would latch secondary-busy and livelock.
             self._dtmcs_strobe(DTMCS_DMIRESET)
             self._idle(self.idle_cycles + tries)    # escalate settling each retry
             status, rdata = self._dmi_collect()
-        return status, rdata
+            if status == RESP_BUSY:
+                continue
+            if status == RESP_FAILED:
+                self._dtmcs_strobe(DTMCS_DMIRESET)
+            return status, rdata
+
+    def _hard_reset_quiet(self) -> None:
+        """Best-effort dmihardreset + IR re-select (used before raising)."""
+        self._ir = None
+        try:
+            self._dtmcs_strobe(DTMCS_DMIHARDRESET)
+        except Exception:                          # noqa: BLE001
+            self._ir = None
+            _log.debug("dmihardreset failed", exc_info=True)
 
     # -- session ---------------------------------------------------------------
     def connect(self) -> None:
         self.open()
+        try:
+            self._connect()
+        except ArvernDebugError:
+            raise
+        except Exception as exc:                     # pyftdi UsbError/JtagError, ...
+            self._ir = None
+            raise TransportError(f"JTAG I/O error on {self.url}: {exc}") from exc
+
+    def _connect(self) -> None:
         self._jtag.reset()
         self._ir = None
         # IDCODE = "is the scan chain alive", not "is it the expected value"
@@ -271,8 +308,12 @@ class JtagTransport(Transport):
         if version != 1:
             _log.warning("dtmcs.version=%d (expected 1)", version)
         if abits != DMI_ABITS:
-            _log.warning("dtmcs.abits=%d (expected %d) -- DR layout assumes %d",
-                         abits, DMI_ABITS, DMI_ABITS)
+            # The dmi DR length (41) is built from abits=7; scanning a different
+            # length would shift garbage into address/op and launch random ops.
+            raise SyncError(
+                f"JTAG dtmcs.abits={abits} on {self.url} (dtmcs=0x{self.dtmcs:08x}); "
+                f"this tool supports abits={DMI_ABITS} only -- wrong device on the "
+                "scan chain, or a multi-TAP chain?")
         if self._idle_override is None:
             self.idle_cycles = idle_hint
         self._dtmcs_strobe(DTMCS_DMIRESET)          # clear any stale sticky error
@@ -288,14 +329,24 @@ class JtagTransport(Transport):
         data = (request[2] << 24) | (request[3] << 16) | (request[4] << 8) | request[5]
         op = request[6] & 0x3
         if op == OP_HARDRESET:                       # dmi.py hardreset() issues op=3
-            self._dtmcs_strobe(DTMCS_DMIHARDRESET)   # NOT a dmi-DR op=3 (that's 'busy')
+            try:                                     # NOT a dmi-DR op=3 (that's 'busy')
+                self._dtmcs_strobe(DTMCS_DMIHARDRESET)
+            except Exception as exc:                 # noqa: BLE001
+                self._ir = None
+                raise TransportError(f"JTAG I/O error on {self.url}: {exc}") from exc
             status, rdata = RESP_SUCCESS, 0
         elif addr == DTMSTS_ADDR and op == OP_READ:
             status, rdata = RESP_SUCCESS, 0          # no RX FIFO on JTAG; keep off the bus
         elif op == OP_NOP:
             status, rdata = RESP_SUCCESS, 0
         else:
-            status, rdata = self._dmi_op(addr, op, data)
+            try:
+                status, rdata = self._dmi_op(addr, op, data)
+            except ArvernDebugError:
+                raise
+            except Exception as exc:                 # pyftdi UsbError/JtagError, ...
+                self.recover_link(hard=True)
+                raise TransportError(f"JTAG I/O error on {self.url}: {exc}") from exc
         return bytes([status & 0x3,
                       (rdata >> 24) & 0xFF, (rdata >> 16) & 0xFF,
                       (rdata >> 8) & 0xFF, rdata & 0xFF])
@@ -304,9 +355,22 @@ class JtagTransport(Transport):
     def transact_many(self, requests, response_len: int):
         """Pipeline a batch of DMI ops into ~one USB round-trip.
 
-        Falls back to the proven per-op loop when batching is off, the batch is
-        trivial, it contains a non-read/write frame, or any op comes back busy --
-        so a mismatch is at worst slow, never wrong.
+        Uses the per-op loop when batching is off, the batch is trivial, or it
+        contains a non-read/write frame (decided before anything is launched).
+
+        Once the burst has started, NO op is ever re-launched: SBA block transfers
+        chain on ``sbautoincrement``, so replaying an op that already executed
+        writes/reads the wrong address. On a busy capture of op ``i`` the results
+        of ops ``0..i-1`` are kept, op ``i``'s result is re-collected (dmireset +
+        NOP), and the burst continues from op ``i+1`` -- the ops after ``i`` were
+        dropped by the DTM's sticky busy, so they never ran.
+
+        Raises:
+            DmiError: an op returned failed (status 2). The sticky error is
+                cleared first; the ops after it were dropped and are NOT retried.
+            TransportError: a busy op never cleared, or the USB/MPSSE I/O failed
+                mid-burst. The link is resynced first; nothing is replayed, so the
+                caller must treat the transfer as incomplete.
         """
         if self._jtag is None:
             raise TransportError("transact_many() before connect()/open()")
@@ -320,46 +384,76 @@ class JtagTransport(Transport):
             if op not in (OP_READ, OP_WRITE):      # nop/hardreset/DTMSTS: don't pipeline
                 return super().transact_many(requests, response_len)
             ops.append((addr, op, data))
+        results = []
         try:
-            # Sub-chunk so the stacked MPSSE commands stay well under pyftdi's
-            # 512-byte auto-flush (FTDI_PIPE_LEN): a mid-stack flush would desync
-            # the deferred read_from_buffer accounting and stall the USB stream.
-            results = []
-            for i in range(0, len(ops), _BURST_CHUNK):
-                results.extend(self._dmi_burst(ops[i:i + _BURST_CHUNK]))
-        except (_BurstBusy, Exception) as exc:     # any hiccup -> re-sync + safe path
-            if not isinstance(exc, _BurstBusy):
-                _log.debug("JTAG burst failed; falling back to per-op", exc_info=True)
-            self.recover_link()
-            return super().transact_many(requests, response_len)
+            while len(results) < len(ops):
+                i = len(results)
+                # Sub-chunk so the stacked MPSSE commands stay well under pyftdi's
+                # 512-byte auto-flush (FTDI_PIPE_LEN).
+                done, fault = self._dmi_burst(ops[i:i + _BURST_CHUNK])
+                results.extend(done)
+                if fault is None:
+                    continue
+                addr, op, _ = ops[len(results)]
+                if fault == RESP_BUSY:
+                    # Op is still outstanding; later launches were dropped.
+                    status, rdata = self._recover_busy(addr, op)
+                else:                              # RESP_FAILED: sticky -> clear it
+                    self._dtmcs_strobe(DTMCS_DMIRESET)
+                    status, rdata = RESP_FAILED, 0
+                if status == RESP_FAILED:
+                    raise DmiError(
+                        f"DMI batch op on 0x{addr:02x} (op={op}) failed (status=2) "
+                        f"after {len(results)} of {len(ops)} ops; link resynced, "
+                        "remaining ops not issued -- retry the operation",
+                        addr=addr, op=op, status=RESP_FAILED)
+                results.append((status, rdata))
+        except ArvernDebugError:
+            raise
+        except Exception as exc:                   # USB/MPSSE hiccup mid-burst
+            _log.debug("JTAG burst failed", exc_info=True)
+            self.recover_link(hard=True)
+            raise TransportError(
+                f"JTAG I/O error mid-batch on {self.url} after {len(results)} of "
+                f"{len(ops)} ops: {exc}; link resynced, transfer incomplete") from exc
         return [bytes([st & 0x3, (d >> 24) & 0xFF, (d >> 16) & 0xFF,
                        (d >> 8) & 0xFF, d & 0xFF]) for (st, d) in results]
 
-    def recover_link(self) -> None:
-        """Re-sync after a burst hiccup so the per-op fallback runs on a clean
-        link. A mid-batch USB timeout leaves stale read data queued in the FTDI;
-        purge it, force an IR re-select, and clear any DMI sticky error."""
+    def recover_link(self, hard: bool = False) -> None:
+        """Re-sync the link. A mid-batch USB timeout leaves stale read data
+        queued in the FTDI; purge it, force an IR re-select, and clear any DMI
+        sticky error. ``hard`` uses dmihardreset instead of dmireset, which also
+        forgets an outstanding transaction -- used after an I/O error, where it
+        is unknown whether an op is still in flight (its result would otherwise
+        be collected as the next op's)."""
         try:
             self._jtag.controller.ftdi.purge_buffers()
         except Exception:                          # noqa: BLE001
             pass
         self._ir = None
         try:
-            self._dtmcs_strobe(DTMCS_DMIRESET)
+            self._dtmcs_strobe(DTMCS_DMIHARDRESET if hard else DTMCS_DMIRESET)
         except Exception:                          # noqa: BLE001
-            pass
+            self._ir = None
 
     def _dmi_burst(self, ops):
-        """Shift ``len(ops)+1`` DMI DR scans back-to-back, draining each capture
-        as it is produced.
+        """Shift DMI DR scans back-to-back, draining each capture as it is
+        produced, and stop at the first non-success capture.
 
         Each JTAG DR scan captures the *previous* op's result, so op ``i``'s
         result is carried out by scan ``i+1`` (a trailing NOP collects the last).
         The DR shift + Exit1/Update sequencing mirrors pyftdi's own
         ``shift_and_update_register`` (write_with_read + a 2-bit TMS read, then
         BitSequence-append the held last bit) so the captured value is bit-for-bit
-        identical to the non-batched path. Raises :class:`_BurstBusy` on a busy
-        capture. Returns ``[(status, rdata), ...]`` for ``ops`` in order.
+        identical to the non-batched path.
+
+        Returns ``(done, fault)``: ``done`` is ``[(status, rdata), ...]`` for the
+        leading ops that succeeded; ``fault`` is ``None`` if all did, else the
+        status (busy/failed) captured for op ``len(done)``. On a fault, op
+        ``len(done)`` was launched (and for busy is still outstanding) while every
+        later op was dropped: the scan that captured the fault latched the sticky
+        error before its own Update-DR, so its launch was dropped, and no further
+        scans are shifted.
         """
         eng = self._jtag
         ctrl = eng.controller
@@ -367,8 +461,8 @@ class JtagTransport(Transport):
         self._set_ir(IR_DMI)
         seq = list(ops) + [(0, OP_NOP, 0)]         # trailing NOP collects op[-1]
         two = self._bits(0b11, length=2)
-        caps = []
-        for (addr, op, data) in seq:
+        done = []
+        for j, (addr, op, data) in enumerate(seq):
             val = (op & 0x3) | ((data & 0xFFFFFFFF) << 2) | ((addr & 0x7F) << 34)
             eng.change_state("shift_dr")
             main = ctrl.write_with_read(self._bits(val, length=DMI_DR_LEN),
@@ -379,28 +473,20 @@ class JtagTransport(Transport):
             # the end of the chunk. Deferring let TDO data pile up undrained in
             # the FT232H while writes kept coming, and once the device stopped
             # accepting them the host's write_data blocked until it raised
-            # `UsbError: [Errno 60] Operation timed out` mid-burst -- which then
-            # surfaced as an unrelated DMI status=2 / "stuck busy" on the
-            # recovery path. Costs nothing in JTAG traffic: the scan count is
-            # unchanged, and pyftdi's write_tms(should_read=True) already forces
-            # a USB round trip per op, so there was never a single-flush burst.
+            # `UsbError: [Errno 60] Operation timed out` mid-burst. Costs nothing
+            # in JTAG traffic: pyftdi's write_tms(should_read=True) already forces
+            # a USB round trip per op. It also lets us stop at the first fault.
             bs = ctrl.read_from_buffer(main)
             last = ctrl.read_from_buffer(2)
             bs.append(self._bits(last.tobyte() & 0x1, length=1))
-            caps.append(int(bs))
+            cap = int(bs)
+            if j > 0:                              # scan j carries op j-1's result
+                status = cap & 0x3
+                if status != RESP_SUCCESS:
+                    return done, status
+                done.append((status, (cap >> 2) & 0xFFFFFFFF))
             self._idle(self.idle_cycles)           # RTI settle
-        out = []
-        for i in range(len(ops)):
-            cap = caps[i + 1]                      # op i's result rides scan i+1
-            status = cap & 0x3
-            # Any non-success (busy=3 OR the sticky failed=2 that abstract-command
-            # register reads provoke when their execution outruns the pipeline)
-            # aborts the burst -> recover (dmireset) + per-op fallback, which lets
-            # the DM degrade to its correct register-streaming path.
-            if status != RESP_SUCCESS:
-                raise _BurstBusy()
-            out.append((status, (cap >> 2) & 0xFFFFFFFF))
-        return out
+        return done, None
 
     def __repr__(self) -> str:
         return f"JtagTransport(url={self.url!r}, freq={self.frequency:.0f})"

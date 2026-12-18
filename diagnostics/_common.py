@@ -101,25 +101,16 @@ def check_dm(diag, target, sba_addr):
     """DM-level checks shared by all transports: read dmstatus (proves the DMI
     round-trips) and one System Bus read at ``sba_addr`` (proves SBA works).
 
-    aRVern is frozen-hart: the SBA master is muxed onto the hart's data port, so
-    a bus access is serviced only while the hart is halted (a trigger while the
-    hart runs reports sberror=7). Halt before the SBA read, then restore the
-    hart's prior run state.
+    Neither needs the hart halted: SBA arbitrates for the core's data AHB port
+    and works on a running hart (``arvern/doc/debug_interface.md``), so the
+    check leaves the hart's run state alone. (Only GPR/CSR abstract access is
+    halted-only, and this check does none.)
     """
     status = target.dm.dmstatus()
     diag.ok("dmstatus", f"0x{status:08x} (DM version={status & 0xF})")
-    was_halted = target.dm.is_halted()
     try:
-        if not was_halted:
-            target.dm.halt()
         word = target.dm.sba_read32(sba_addr)
         diag.ok(f"SBA read @ 0x{sba_addr:08x}", f"0x{word:08x}")
     except Exception as exc:  # noqa: BLE001
         diag.fail(f"SBA read @ 0x{sba_addr:08x}", str(exc),
                   "check the address is mapped; try --sba-addr <mapped addr>")
-    finally:
-        if not was_halted:
-            try:
-                target.dm.resume()
-            except Exception:  # noqa: BLE001
-                pass

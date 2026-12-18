@@ -31,6 +31,7 @@ import logging
 import sys
 
 from . import __version__
+from .argtypes import positive_int, ranged_int
 from .csr import id_text
 from .errors import ArvernDebugError
 from .ports import resolve_link
@@ -41,6 +42,10 @@ from .target import ADAPTERS, PLANNED_TRANSPORTS, TRANSPORTS, Target
 def _int(s: str) -> int:
     """Parse an int in any base (0x.., 0b.., decimal)."""
     return int(s, 0)
+
+
+_ranged = ranged_int          # local aliases (kept for readability below)
+_positive_int = positive_int
 
 
 def _ensure_halted(t: Target) -> None:
@@ -224,13 +229,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--port", default=None,
                    help="serial device (e.g. /dev/cu.usbserial-XX, COM4); "
                         "omit or pass 'auto' to auto-detect the sole USB serial port")
-    p.add_argument("-b", "--baud", type=int, default=115200, help="host baud (default 115200)")
+    p.add_argument("-b", "--baud", type=_positive_int, default=115200, help="host baud (default 115200)")
     p.add_argument("-t", "--timeout", type=float, default=1.0, help="per-op timeout in seconds")
-    p.add_argument("--break-baud", type=int, default=300, dest="break_baud",
+    p.add_argument("--break-baud", type=_positive_int, default=300, dest="break_baud",
                    help="baud for the auto-baud break re-arm frame (default 300)")
     p.add_argument("--slow", action="store_true",
                    help="disable FTDI fast mode (use the standard VCP driver)")
-    p.add_argument("--i2c-addr", type=lambda s: int(s, 0), default=0x30, dest="i2c_addr",
+    p.add_argument("--i2c-addr", type=_ranged("I2C address", 0, 0x7F), default=0x30,
+                   dest="i2c_addr",
                    metavar="ADDR", help="I2C target address for --transport i2c "
                                         "(7-bit, default 0x30)")
     p.add_argument("--i2c-speed", default="400k", dest="i2c_speed",
@@ -255,12 +261,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("regs", help="dump all GPRs + pc").set_defaults(func=_cmd_regs)
 
     sp = sub.add_parser("reg", help="read/write a GPR")
-    sp.add_argument("n", type=int, help="register index 0..31")
+    sp.add_argument("n", type=_ranged("register index", 0, 31), help="register index 0..31")
     sp.add_argument("value", type=_int, nargs="?", default=None, help="value to write (omit to read)")
     sp.set_defaults(func=_cmd_reg)
 
     sp = sub.add_parser("csr", help="read/write a CSR")
-    sp.add_argument("addr", type=_int, help="CSR address (12-bit)")
+    sp.add_argument("addr", type=_ranged("CSR address", 0, 0xFFF), help="CSR address (12-bit)")
     sp.add_argument("value", type=_int, nargs="?", default=None, help="value to write (omit to read)")
     sp.set_defaults(func=_cmd_csr)
 
@@ -298,6 +304,15 @@ def main(argv=None) -> int:
         level = logging.DEBUG
     logging.basicConfig(level=level, format="%(name)s: %(message)s")
 
+    # Fail on a missing/unreadable image BEFORE touching the link.
+    if getattr(args, "file", None) is not None:
+        try:
+            with open(args.file, "rb"):
+                pass
+        except OSError as exc:
+            print(f"error: cannot read {args.file}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
+
     try:
         port, adapter, detected = resolve_link(args.transport, args.port, args.adapter)
         if detected:
@@ -308,13 +323,13 @@ def main(argv=None) -> int:
             i2c_addr=args.i2c_addr, i2c_speed=args.i2c_speed,
             jtag_freq=args.jtag_freq, adapter=adapter,
         )
-    except ArvernDebugError as exc:
+    except (ArvernDebugError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     try:
         return args.func(target, args)
-    except ArvernDebugError as exc:
+    except (ArvernDebugError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:

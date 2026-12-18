@@ -26,7 +26,11 @@ repeated START, which is exactly pyftdi's ``I2cPort.exchange(out, readlen)``.
 Clock stretching is enabled so the DTM's read-phase SCL-hold (``ST_READ_LOAD``)
 is honoured -- the same requirement the USB-ISS backend meets with a HW I2C mode.
 
-Wiring note: MPSSE is libusb, NOT a COM port -- the device is a pyftdi URL
+Wiring note: clock stretching needs **D7 (ADBUS7) jumpered to D0 (SCL)** --
+pyftdi senses the stretched SCL on AD7; without it the hold is ignored and reads
+return garbage. SDA is D1 (out) + D2 (in) tied together.
+
+MPSSE is libusb, NOT a COM port -- the device is a pyftdi URL
 (``ftdi://ftdi:232h/1`` = the first FT232H), not a ``/dev`` path. libusb access
 is out-of-box on macOS; Linux needs a udev rule; Windows needs a WinUSB/libusbK
 driver (Zadig).

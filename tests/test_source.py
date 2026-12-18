@@ -22,6 +22,22 @@ def test_loc_is_range_based():
     assert sm.loc(0x9999) == ("a.c", 12)     # past the last -> last row
 
 
+def test_end_sequence_sentinel_stops_mapping():
+    # A line sequence ends at 0x1010 (end_sequence row -> sentinel); the next
+    # starts at 0x2000. Addresses in the gap belong to no line; a sequence that
+    # starts exactly where the previous ended still maps (sentinel sorts first).
+    sm = SourceMap([(0x1000, "a.c", 10), (0x1008, "a.c", 11), (0x1010, None, 0),
+                    (0x2000, "b.c", 5), (0x2004, None, 0),
+                    (0x2004, "c.c", 7), (0x2008, None, 0)])
+    assert len(sm) == 4                      # sentinels aren't source rows
+    assert sm.loc(0x100C) == ("a.c", 11)
+    assert sm.loc(0x1010) is None            # one past the sequence's last insn
+    assert sm.loc(0x1800) is None            # gap between sequences
+    assert sm.loc(0x2000) == ("b.c", 5)
+    assert sm.loc(0x2004) == ("c.c", 7)      # back-to-back sequence
+    assert sm.loc(0x9999) is None            # past the last sequence
+
+
 def test_from_elf_without_dwarf_is_empty(tmp_path):
     from tests.test_elf import build_elf32
     elf = tmp_path / "nodwarf.elf"

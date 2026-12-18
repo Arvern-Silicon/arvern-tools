@@ -36,7 +36,7 @@ def test_explicit_port_is_used_as_given(monkeypatch):
 
 @pytest.mark.parametrize("port", [None, "auto"])
 def test_uart_port_autodetects(monkeypatch, port):
-    monkeypatch.setattr(ports, "autodetect_port", lambda: "/dev/cu.usbserial-X")
+    monkeypatch.setattr(ports, "autodetect_port", lambda *a: "/dev/cu.usbserial-X")
     assert resolve_link("uart", port) == ("/dev/cu.usbserial-X", "auto", True)
 
 
@@ -58,7 +58,7 @@ def test_i2c_auto_detected_ft232h_needs_no_serial_port(monkeypatch):
 
 def test_i2c_usb_iss_uses_the_serial_port(monkeypatch):
     monkeypatch.setattr(ports, "detect_adapter", lambda t: "usb-iss")
-    monkeypatch.setattr(ports, "autodetect_port", lambda: "/dev/cu.usbmodemISS")
+    monkeypatch.setattr(ports, "autodetect_port", lambda *a: "/dev/cu.usbmodemISS")
     assert resolve_link("i2c", None) == ("/dev/cu.usbmodemISS", "usb-iss", True)
 
 
@@ -87,7 +87,7 @@ def _headless_gdbserver(monkeypatch, seen):
 def test_gdbserver_autodetects_the_port(monkeypatch, capsys, argv):
     seen = {}
     gs = _headless_gdbserver(monkeypatch, seen)
-    monkeypatch.setattr(ports, "autodetect_port", lambda: "/dev/cu.usbserial-X")
+    monkeypatch.setattr(ports, "autodetect_port", lambda *a: "/dev/cu.usbserial-X")
     assert gs.main(argv) == 0
     assert seen["port"] == "/dev/cu.usbserial-X"
     assert "auto-detected port: /dev/cu.usbserial-X" in capsys.readouterr().err
@@ -116,7 +116,7 @@ def test_gdbserver_without_pyside6_falls_back_to_headless(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "PySide6", None)  # find_spec -> None
     seen = {}
     gs = _headless_gdbserver(monkeypatch, seen)
-    monkeypatch.setattr(ports, "autodetect_port", lambda: "/dev/cu.usbserial-X")
+    monkeypatch.setattr(ports, "autodetect_port", lambda *a: "/dev/cu.usbserial-X")
     assert gs.main([]) == 0                             # bare launch, no GUI possible
     err = capsys.readouterr().err
     assert "pip install '.[gui]'" in err and "headless" in err

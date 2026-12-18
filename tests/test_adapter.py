@@ -114,4 +114,42 @@ def test_open_link_auto_uses_detection(monkeypatch):
 
     monkeypatch.setattr(ports_mod, "detect_adapter", _boom)
     with pytest.raises(ArvernDebugError, match="no adapter for the test"):
-        Target.open_link("i2c", port="/dev/fake", adapter="auto")
+        Target.open_link("i2c", port=None, adapter="auto")
+
+
+# -- T7: an explicit port names its adapter; no bus-wide detection -------------
+def test_adapter_for_explicit_port(ports):
+    from arvern_debug.ports import adapter_for_port
+    ports.extend([USB_ISS, FT232R, FT232H])
+    assert adapter_for_port("uart", FT232R.device) == "generic"
+    assert adapter_for_port("uart", USB_ISS.device) == "usb-iss"
+    assert adapter_for_port("uart", "/dev/pts/7") == "generic"       # pty, unlisted
+    assert adapter_for_port("i2c", USB_ISS.device) == "usb-iss"
+    assert adapter_for_port("i2c", "ftdi://ftdi:232h/1") == "ft232h"
+    assert adapter_for_port("jtag", "ftdi://ftdi:232h/1") == "ft232h"
+    assert adapter_for_port("uart", None) is None
+    assert adapter_for_port("uart", "auto") is None
+
+
+def test_open_link_explicit_port_skips_ambiguous_detection(ports, monkeypatch):
+    # USB-ISS + FT232R both plugged: detect_adapter("uart") would be ambiguous,
+    # but -p names the FT232R, so the generic UART path is used.
+    ports.extend([USB_ISS, FT232R])
+    seen = {}
+
+    def _open_uart(port, adapter="auto", **kw):
+        seen["adapter"] = adapter
+        return "target"
+
+    monkeypatch.setattr(Target, "open_uart", staticmethod(_open_uart))
+    assert Target.open_link("uart", port=FT232R.device, adapter="auto") == "target"
+    assert seen["adapter"] == "generic"
+
+
+def test_autodetect_port_filters_by_adapter(ports):
+    from arvern_debug.ports import autodetect_port
+    ports.extend([USB_ISS, FT232R])
+    assert autodetect_port("usb-iss") == USB_ISS.device
+    assert autodetect_port("generic") == FT232R.device
+    with pytest.raises(ArvernDebugError, match="multiple"):
+        autodetect_port()

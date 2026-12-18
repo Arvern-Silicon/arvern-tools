@@ -60,6 +60,8 @@ TX_BUF = 30            # USB-ISS serial TX buffer (bytes); NACK if a write overf
 
 def baud_to_divisor(baud: int) -> int:
     """USB-ISS serial baud divisor: ``round(48e6/(16*baud)) - 1`` (0..0xFFFF)."""
+    if int(baud) <= 0:
+        raise ValueError(f"baud must be a positive integer, got {baud!r}")
     div = round(48_000_000 / (16 * int(baud))) - 1
     if not (0 <= div <= 0xFFFF):
         raise ValueError(f"baud {baud} out of USB-ISS serial range "
@@ -76,12 +78,17 @@ class UsbIssUartTransport(Transport):
                  serial_baud=1_000_000, sync_attempts=8):
         self.port = port
         self.baud = int(baud)                 # DTM-facing baud (set via divisor)
+        baud_to_divisor(self.baud)            # validate early (ValueError)
         self.read_timeout = float(read_timeout)
         self.break_baud = int(break_baud)     # slow divisor used to emulate a break
         self.serial_baud = int(serial_baud)   # nominal CDC rate (ignored by the device)
         self.sync_attempts = int(sync_attempts)
         self._ser = None
         self._rxbuf = bytearray()             # RX bytes collected but not yet consumed
+        # Left set when an exchange fails (short read / I/O error): late bytes may
+        # still arrive and the DTM may be mid-frame, so the next transact flushes
+        # and re-arms (break + 0x80) first. Off the hot path.
+        self._dirty = False
         self._bit_time = 10.0 / self.baud
 
     # -- lifecycle -------------------------------------------------------------
@@ -95,8 +102,14 @@ class UsbIssUartTransport(Transport):
         except Exception as exc:
             raise TransportError(
                 f"could not open USB-ISS port {self.port!r}: {exc}") from exc
-        self._check_version()
-        self._set_serial_mode(self.baud)
+        try:
+            self._check_version()
+            self._set_serial_mode(self.baud)
+        except BaseException:
+            # Don't leak the handle: a later open() would short-circuit on it
+            # and skip the (failed) setup.
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._ser is not None:
@@ -106,11 +119,19 @@ class UsbIssUartTransport(Transport):
                 self._ser = None
 
     # -- USB-ISS setup ---------------------------------------------------------
+    def _io(self, fn, *args):
+        """Run a pyserial call, mapping I/O errors (unplug, ...) to TransportError."""
+        try:
+            return fn(*args)
+        except OSError as exc:                    # serial.SerialException
+            self._dirty = True
+            raise TransportError(f"USB-ISS I/O on {self.port} failed: {exc}") from exc
+
     def _check_version(self) -> None:
         """ISS_VERSION: 3 bytes back, byte0 must be the module id 0x07."""
-        self._ser.write(bytes([ISS_CMD, ISS_VERSION]))
-        self._ser.flush()
-        v = self._ser.read(3)
+        self._io(self._ser.write, bytes([ISS_CMD, ISS_VERSION]))
+        self._io(self._ser.flush)
+        v = self._io(self._ser.read, 3)
         if len(v) != 3 or v[0] != ISS_MODULE_ID:
             raise TransportError(
                 f"USB-ISS not detected on {self.port} (ISS_VERSION returned "
@@ -120,11 +141,11 @@ class UsbIssUartTransport(Transport):
     def _set_serial_mode(self, baud: int) -> None:
         """ISS_MODE serial at ``baud`` (via divisor); expect the [0xFF,0x00] ack."""
         div = baud_to_divisor(baud)
-        self._ser.reset_input_buffer()
-        self._ser.write(bytes([ISS_CMD, ISS_MODE, SERIAL_MODE,
-                               (div >> 8) & 0xFF, div & 0xFF]))
-        self._ser.flush()
-        r = self._ser.read(2)
+        self._io(self._ser.reset_input_buffer)
+        self._io(self._ser.write, bytes([ISS_CMD, ISS_MODE, SERIAL_MODE,
+                                         (div >> 8) & 0xFF, div & 0xFF]))
+        self._io(self._ser.flush)
+        r = self._io(self._ser.read, 2)
         if r[:1] != b"\xff":
             raise TransportError(
                 f"USB-ISS serial mode @ {baud} baud (divisor 0x{div:04x}) rejected "
@@ -136,8 +157,8 @@ class UsbIssUartTransport(Transport):
         ``(ack, tx_buf_remaining, rx_bytes)``. ``tx`` must be <= 30 bytes."""
         if len(tx) > TX_BUF:
             raise TransportError(f"USB-ISS serial TX {len(tx)}B exceeds {TX_BUF}B buffer")
-        self._ser.write(bytes([SERIAL_IO]) + tx)
-        self._ser.flush()
+        self._io(self._ser.write, bytes([SERIAL_IO]) + tx)
+        self._io(self._ser.flush)
         hdr = self._read_exact(3)                 # [ack, txcount, rxcount]
         if len(hdr) < 3:
             raise TransportError(
@@ -157,7 +178,7 @@ class UsbIssUartTransport(Transport):
         deadline = time.monotonic() + self.read_timeout
         buf = bytearray()
         while len(buf) < n:
-            chunk = self._ser.read(n - len(buf))
+            chunk = self._io(self._ser.read, n - len(buf))
             if chunk:
                 buf.extend(chunk)
             elif time.monotonic() >= deadline:
@@ -174,6 +195,12 @@ class UsbIssUartTransport(Transport):
         """
         self.open()
         self._rxbuf.clear()
+        self._handshake(break_first=False)
+
+    def _handshake(self, break_first: bool) -> None:
+        """The ``0x80`` auto-baud handshake loop (optionally re-arming first)."""
+        if break_first:
+            self._break()
         for attempt in range(1, self.sync_attempts + 1):
             ack, _tx, rx = self._serial_io(bytes([SYNC_CHAR]))
             if ack == 0x00:                       # TX buffer full: let it drain, retry
@@ -189,6 +216,7 @@ class UsbIssUartTransport(Transport):
                 del self._rxbuf[:idx + 1]         # consume up to & incl. the echo
                 _log.debug("USB-ISS serial auto-baud OK @ %d baud (attempt %d)",
                            self.baud, attempt)
+                self._dirty = False
                 return
             _log.debug("USB-ISS serial sync attempt %d/%d missed -> break + retry",
                        attempt, self.sync_attempts)
@@ -227,6 +255,14 @@ class UsbIssUartTransport(Transport):
         ``0x62`` accumulating RX until ``response_len`` bytes arrive."""
         if self._ser is None:
             raise TransportError("transact() before connect()/open()")
+        if self._dirty:
+            # A previous exchange failed: drop stale RX (ours and the adapter's)
+            # and re-arm the DTM so a late reply can't be read as this one.
+            _log.debug("previous exchange failed -> flush + break + re-sync")
+            self._rxbuf.clear()
+            self._io(self._ser.reset_input_buffer)
+            self._handshake(break_first=True)
+        self._dirty = True                        # cleared only on a complete exchange
         _log.debug("TX %s", bytes(request).hex())
         deadline = time.monotonic() + self.read_timeout
         ack, _tx, rx = self._serial_io(bytes(request))
@@ -244,6 +280,7 @@ class UsbIssUartTransport(Transport):
         resp = bytes(self._rxbuf[:response_len])
         del self._rxbuf[:response_len]
         _log.debug("RX %s", resp.hex())
+        self._dirty = False
         return resp
 
     def __repr__(self) -> str:

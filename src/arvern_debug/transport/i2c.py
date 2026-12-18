@@ -74,7 +74,11 @@ class I2cTransport(Transport):
     def __init__(self, backend: I2cBackend, target_addr: int = 0x30,
                  read_timeout: float = 1.0):
         self.backend = backend
-        self.target_addr = target_addr & 0x7F
+        if not 0 <= int(target_addr) <= 0x7F:
+            # Masking would silently talk to a different device (0xA0 -> 0x20).
+            raise ValueError(f"I2C target address 0x{int(target_addr):x} is not a "
+                             "7-bit address (0x00..0x7f)")
+        self.target_addr = int(target_addr)
         self.read_timeout = float(read_timeout)
 
     def open(self) -> None:

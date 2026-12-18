@@ -52,6 +52,41 @@ def test_load_elf_no_run_leaves_halted(tmp_path):
     t.close()
 
 
+def test_load_elf_starts_at_entry_point(tmp_path):
+    # The ELF entry (0x20000010) is not the reset vector: after load the hart
+    # must resume from e_entry, and resethaltreq must not stay armed.
+    from arvern_debug.dm import REGNO_DPC
+    payload = bytes(64)
+    elf = _write(tmp_path, "fw.elf",
+                 build_elf32([(0x20000000, payload, len(payload))], entry=0x20000010))
+    from arvern_debug.mock import MockDm
+    model = MockDm()
+    t = Target.open_mock(model)
+    t.halt()
+    t.write_csr(REGNO_DPC, 0x12345678)
+    writes = []
+    orig = t.write_csr
+    t.write_csr = lambda csr, v: (writes.append((csr, v)), orig(csr, v))[1]
+    assert _load(t, _args(elf)) == 0
+    assert (REGNO_DPC, 0x20000010) in writes
+    assert not t.is_halted()                  # running
+    assert not model.resethaltreq             # a later board reset won't halt
+    t.close()
+
+
+def test_load_elf_no_run_sets_dpc_to_entry(tmp_path):
+    from arvern_debug.dm import REGNO_DPC
+    elf = _write(tmp_path, "fw.elf",
+                 build_elf32([(0x20000000, bytes(16), 16)], entry=0x20000008))
+    t = Target.open_mock()
+    t.halt()
+    t.write_csr(REGNO_DPC, 0x12345678)
+    assert _load(t, _args(elf, no_run=True)) == 0
+    assert t.is_halted()
+    assert t.pc() == 0x20000008               # GDB/resume starts at e_entry
+    t.close()
+
+
 def test_load_raw_binary_at_addr(tmp_path):
     blob = b"\x11\x22\x33\x44\x55\x66\x77\x88"
     bin_ = _write(tmp_path, "app.bin", blob)
